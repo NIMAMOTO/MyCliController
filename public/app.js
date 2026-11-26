@@ -1095,6 +1095,7 @@ function syncComposers() { claimInput(); for (const p of panesOn()) syncComposer
 function autosize() { if ($('#composer').hidden) return; input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + 'px'; }
 input.addEventListener('input', autosize);
 input.addEventListener('keydown', e => {
+  if (REF.open && refKey(e)) return;
   if (cmd.open && cmdKey(e)) return;
   if (pop.open && popKey(e)) return;
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); send(); }
@@ -1107,7 +1108,12 @@ input.addEventListener('input', () => {
   // "/name" (single slash, no space yet) opens the command menu
   const c = input.value.match(/^\/([^\s\/]*)$/);
   if (c) { cmd.carry = null; openCmd(c[1]); } else if (cmd.open && cmd.carry == null) closeCmd();
+  // "@keyword" before the caret opens the 引用其他對話 picker
+  const r = !c && !m && refQueryAtCaret();
+  if (r) { if (!REF.open || REF.start !== r.start) openRef(r.q, r.start); else { REF.q = r.q; REF.idx = 0; renderRef(); } }
+  else if (REF.open) closeRef();
 });
+input.addEventListener('blur', () => { if (REF.open) setTimeout(() => { if (document.activeElement !== input) closeRef(); }, 150); });
 input.addEventListener('paste', e => {
   const files = [...(e.clipboardData && e.clipboardData.files || [])];
   if (files.length) { e.preventDefault(); files.forEach(addAttachment); }
@@ -1211,13 +1217,23 @@ const ATT_PATH_RE = /(?:^|\n\n)附加檔案（路徑）：\n((?:- [^\n]+(?:\n|$)
 async function sendPayload(text, atts) {
   const paths = [];
   for (const a of atts) if (a.mode === 'path') paths.push(await uploadAtt(a));
-  const images = atts.filter(a => a.mode !== 'path').map(a => a.kind === 'pdf' ? { kind: 'pdf', data: a.data, name: a.name }
-    : a.kind === 'text' ? { kind: 'text', text: a.text, name: a.name } : { mediaType: a.mediaType, data: a.data });
+  const refs = [];
+  for (const a of atts) if (a.kind === 'ref') refs.push(await refBody(a));
+  const images = refs.concat(atts.filter(a => a.mode !== 'path' && a.kind !== 'ref').map(a => a.kind === 'pdf' ? { kind: 'pdf', data: a.data, name: a.name }
+    : a.kind === 'text' ? { kind: 'text', text: a.text, name: a.name } : { mediaType: a.mediaType, data: a.data }));
   if (paths.length) text = (text ? text + '\n\n' : '') + ATT_PATH_HEAD + '\n' + paths.map(x => '- ' + x).join('\n');
   return { text, images };
 }
 // a file chip (attachment bar, sent messages): icon + name + type/size. f.path: a copied file (click: show it in Explorer)
 function fileChip(f) {
+  // a sent @ reference: @ icon, click opens that conversation
+  const rm = !f.path && f.name && f.name.match(REF_NAME_RE);
+  if (rm) {
+    const s = (S.sessions || []).find(x => x.id.startsWith(rm[1]));
+    const full = /（全文）$/.test(f.name), title = f.name.replace(/^引用對話：/, '').replace(/（[0-9a-f]{8}）(?:（全文）)?$/, '');
+    return el('div', { class: 'fchip refsent', title: s ? '點一下打開這個對話' : '這個對話已經不在了', onclick: s ? () => openSession(s.id) : null },
+      ico('at', 15), el('span', { class: 'fname' }, title), el('span', { class: 'fmeta' }, '引用對話 · ' + (full ? '全文' : '自動')));
+  }
   const type = f.path ? '路徑' : f.kind === 'pdf' ? 'PDF' : f.kind === 'text' ? '文字' : '檔案';
   return el('div', { class: 'fchip' + (f.path ? ' link' : ''), title: (f.path || f.name) + (f.size ? '　' + fmtBytes(f.size) : '') + (f.path ? '\n（點一下在檔案總管中顯示）' : ''), onclick: f.path ? () => reveal(f.path) : null },
     ico(f.path ? 'folder' : 'file', 15), el('span', { class: 'fname' }, f.name), el('span', { class: 'fmeta' }, type + (f.size ? ' · ' + fmtBytes(f.size) : '')));
@@ -1226,6 +1242,16 @@ function renderAttachments() {
   inActive(() => {
     const a = $('#attachments'); a.innerHTML = '';
     S.attachments.forEach((at, i) => {
+      if (at.kind === 'ref') { // 引用其他對話：自動／全文
+        const seg = (mode, label, tip) => el('button', { class: at.mode === mode ? 'on' : '', title: tip, onclick: () => { at.mode = mode; renderAttachments(); } }, label);
+        a.append(el('div', { class: 'att file ref' },
+          refChipView(at),
+          el('div', { class: 'amode' },
+            seg('auto', '自動', '只附上這個對話的索引，Claude 需要時自己讀（通常只讀最後幾輪，最省 token）'),
+            seg('full', '全文', '送出時把整理過的整段對話直接附上')),
+          el('button', { class: 'x', title: '移除', onclick: () => { S.attachments.splice(i, 1); renderAttachments(); } }, ico('x', 11))));
+        return;
+      }
       const img = !!at.url;
       const seg = (mode, label, tip) => el('button', { class: at.mode === mode ? 'on' : '', title: tip, disabled: mode === 'body' && !at.bodyOk, onclick: () => { at.mode = mode; renderAttachments(); } }, label);
       const modeBar = el('div', { class: 'amode', title: at.bodyOk ? '' : at.why + '，只能附加路徑' },
@@ -2553,7 +2579,141 @@ $('#btnCmds').onclick = () => {
 };
 document.addEventListener('mousedown', e => {
   if (cmd.open && !e.target.closest('#cmdPop') && !e.target.closest('#btnCmds') && e.target !== input) closeCmd();
+  if (REF.open && !e.target.closest('#refPop') && e.target !== input) closeRef();
 });
+
+// ---------- @ 引用其他對話 ----------
+// 在輸入框打 @ 就跳出對話清單（同資料夾的排前面），選一個變成「引用小卡」附件：
+//   自動（預設）— 只附上這個對話的索引（標題、session_id…），Claude 需要時自己用 read_session 讀
+//   全文        — 送出時把整理過的整段對話（只有雙方說的話，工具呼叫縮成一行）直接附上
+// 送出的形式和文字檔附件一樣（document），標題「引用對話：<標題>（<id 前 8 碼>）」，對話裡的小卡點一下就打開那個對話。
+const REF = { open: false, q: '', idx: 0, items: [], start: -1 };
+const REF_NAME = (title, id) => `引用對話：${title}（${id.slice(0, 8)}）`;
+const REF_NAME_RE = /^引用對話：.*（([0-9a-f]{8})）(?:（全文）)?$/;
+// 和左側列表一樣「資料夾 > 對話」兩層：目前資料夾排第一，其他資料夾依最近更新；資料夾名稱符合關鍵字時，整個資料夾的對話都列出來
+function refCandidates() {
+  const q = REF.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const here = S.cwd ? folderKeyOf(S.cwd) : null;
+  const groups = new Map();
+  for (const s of S.sessions || []) {
+    if (s.id === S.cur || s.virtual || s.scratch) continue;
+    const hay = (s.title + '\n' + baseName(s.cwd) + '\n' + (s.cwd || '')).toLowerCase();
+    if (!q.every(t => hay.includes(t))) continue;
+    const k = folderKeyOf(s.cwd);
+    if (!groups.has(k)) groups.set(k, { key: k, cwd: s.cwd, here: !!here && k === here, items: [] });
+    groups.get(k).items.push(s);
+  }
+  const gs = [...groups.values()];
+  for (const g of gs) { g.items.sort((a, b) => (a.hidden - b.hidden) || b.updatedAt - a.updatedAt); g.latest = g.items[0].updatedAt; }
+  gs.sort((a, b) => (b.here - a.here) || b.latest - a.latest);
+  return gs;
+}
+function folderKeyOf(p) { return String(p || '').replace(/[\\/]+$/, '').toLowerCase(); }
+function openRef(q, start) {
+  REF.open = true; REF.q = q; REF.start = start; REF.idx = 0;
+  if (cmd.open) closeCmd();
+  if (pop.open) closePop();
+  $('#refPop').hidden = false;
+  renderRef();
+}
+function closeRef() { REF.open = false; $('#refPop').hidden = true; }
+function renderRef() {
+  const list = $('#refList'); list.innerHTML = '';
+  const groups = refCandidates();
+  REF.items = groups.flatMap(g => g.items.map(s => ({ s })));
+  REF.starts = []; { let k = 0; for (const g of groups) { REF.starts.push(k); k += g.items.length; } } // 每個資料夾第一個對話的位置（← → 跳資料夾用）
+  if (REF.idx >= REF.items.length) REF.idx = Math.max(0, REF.items.length - 1);
+  $('#refHint').textContent = REF.q ? '@' + REF.q : '輸入關鍵字篩選（標題、資料夾）';
+  if (!REF.items.length) list.append(el('div', { class: 'ppempty muted' }, REF.q ? '沒有符合「' + REF.q + '」的對話' : '沒有其他對話'));
+  let i = 0;
+  for (const g of groups) { // 左側列表同款：資料夾顏色的 ┌ 括弧、標題 (N)，底下是對話
+    const box = el('div', { class: 'group gbracket', style: '--bk:' + folderColor(folderKey(g.cwd)) },
+      el('div', { class: 'ghead', title: g.cwd || '' },
+        el('span', { class: 'glabel' }, baseName(g.cwd) || '(未知)'), el('span', { class: 'gn' }, '(' + g.items.length + ')'),
+        g.here ? el('span', { class: 'refhere' }, '目前資料夾') : null));
+    box.firstChild.onmousedown = e => e.preventDefault();
+    for (const s of g.items) {
+      const at = i++;
+      const row = el('div', { class: 'sitem' + (at === REF.idx ? ' on' : '') + (s.hidden ? ' ishidden' : ''), title: `${s.title}\n${s.cwd || ''}` },
+        el('div', { class: 'sbody' }, el('div', { class: 'stitle' }, s.title)),
+        el('span', { class: 'stime muted' }, relTime(s.updatedAt)),
+        el('span', { class: 'sflag' + (s.running ? ' run' : ''), title: s.running ? '執行中' : '' }));
+      row.onmousemove = () => { if (REF.idx !== at) { REF.idx = at; list.querySelectorAll('.sitem').forEach((r, j) => r.classList.toggle('on', j === at)); } };
+      row.onmousedown = e => e.preventDefault(); // keep the focus (and caret) in the input box
+      row.onclick = () => pickRef(s);
+      box.append(row);
+    }
+    list.append(box);
+  }
+  const on = list.querySelector('.sitem.on'); if (on) on.scrollIntoView({ block: 'nearest' });
+}
+function refKey(e) {
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const n = REF.items.length; if (!n) return true;
+    REF.idx = (REF.idx + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; renderRef(); return true;
+  }
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { // ← 上一個資料夾、→ 下一個資料夾（跳到它的第一個對話，頭尾相接）
+    e.preventDefault();
+    const st = REF.starts || [], m = st.length; if (!m) return true;
+    let g = 0; while (g + 1 < m && st[g + 1] <= REF.idx) g++;
+    REF.idx = st[(g + (e.key === 'ArrowRight' ? 1 : -1) + m) % m]; renderRef(); return true;
+  }
+  if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') {
+    e.preventDefault();
+    const it = REF.items[REF.idx]; if (it) pickRef(it.s);
+    return true;
+  }
+  if (e.key === 'Escape') { e.preventDefault(); closeRef(); return true; }
+  return false;
+}
+// the "@keyword" right before the caret (an @ at the start or after a space / line break)
+function refQueryAtCaret() {
+  const pos = input.selectionStart ?? input.value.length;
+  const m = input.value.slice(0, pos).match(/(^|\s)@([^\s@]*)$/);
+  return m ? { q: m[2], start: pos - m[2].length - 1 } : null;
+}
+function pickRef(s) {
+  // take the "@keyword" out of the text; the reference becomes a chip in the attachment bar
+  const pos = input.selectionStart ?? input.value.length;
+  if (REF.start >= 0 && input.value[REF.start] === '@') {
+    input.value = input.value.slice(0, REF.start) + input.value.slice(pos);
+    input.selectionStart = input.selectionEnd = REF.start;
+  }
+  closeRef(); autosize(); input.focus();
+  if (S.attachments.some(a => a.kind === 'ref' && a.ref.id === s.id)) { toast('已經引用過這個對話'); return; }
+  const at = { kind: 'ref', ref: { id: s.id, title: s.title, cwd: s.cwd }, name: REF_NAME(s.title, s.id), mode: 'auto', bodyOk: true, info: null };
+  S.attachments.push(at); renderAttachments();
+  // how big 全文 would be (shown on the chip, so switching to it is an informed choice)
+  api('GET', `/api/ref/read?id=${s.id}&full=1`).then(r => { at.info = { rounds: r.rounds, tokens: r.tokens }; renderAttachments(); })
+    .catch(e => { at.info = { err: e.message }; renderAttachments(); });
+}
+function refChipView(at) {
+  const i = at.info;
+  // 全文的大小（估算：中日韓文字 1 字 ≈ 1 token、其他 4 字元 ≈ 1 token），兩種模式都顯示同一個數字
+  const meta = !i ? '計算中…' : i.err ? '讀不到：' + i.err : `${i.rounds} 輪 · ≈${fmtTok(i.tokens)} token`;
+  return el('div', { class: 'fchip', title: `${at.ref.title}\n${at.ref.cwd || ''}\nsession_id：${at.ref.id}` },
+    ico('at', 15), el('span', { class: 'fname' }, at.ref.title), el('span', { class: 'fmeta' }, meta));
+}
+// what goes to Claude for a reference: { kind: 'text', name, text }
+async function refBody(at) {
+  if (at.mode === 'full') {
+    const r = await api('GET', `/api/ref/read?id=${at.ref.id}&full=1`);
+    return { kind: 'text', name: at.name + '（全文）', text: '以下是使用者引用的另一個對話的全文（已整理：只有使用者和 Claude 說的話，工具呼叫縮成一行）。\n\n' + r.text };
+  }
+  const s = (S.sessions || []).find(x => x.id === at.ref.id) || {};
+  const i = at.info && !at.info.err ? at.info : null;
+  return { kind: 'text', name: at.name, text: [
+    '使用者引用了另一個對話（這裡只附上索引）。需要它的內容時，用 read_session 工具讀取：不指定範圍會先給各輪開頭和最後 3 輪，結論通常就在那裡；需要更多再指定 from / to。',
+    `- 標題：${at.ref.title}`,
+    `- session_id：${at.ref.id}`,
+    `- 資料夾：${at.ref.cwd || '(未知)'}`,
+    i ? `- 共 ${i.rounds} 輪，全文約 ${i.tokens} token` : null,
+    s.updatedAt ? `- 最後更新：${new Date(s.updatedAt).toLocaleString()}` : null,
+    s.running ? '- 這個對話目前還在執行中' : null,
+  ].filter(Boolean).join('\n') };
+}
 
 // ---------- saved prompts (常用 Prompt) ----------
 S.prompts = [];

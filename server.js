@@ -491,6 +491,7 @@ async function sendMessage(id, text, images, opts = {}) {
   if (model) args.push('--model', model);
   if (effort) args.push('--effort', effort);
   args.push('--permission-mode', permissionMode);
+  if (store.prefs.sessionTools !== false) args.push(...refMcpArgs(id, r.cwd)); // read_session / search_sessions (引用其他對話)
   try { fs.mkdirSync(ATTACH_DIR, { recursive: true }); args.push('--add-dir', ATTACH_DIR); } catch {} // 附加路徑的檔案放這裡：讓 Claude 不用另外要權限就能讀
   log('spawn', r.cwd, acct === ACC.MAIN ? '' : '[account ' + ACC.label(acct) + ']', args.join(' '));
   const proc = spawn(CLAUDE_BIN, CLAUDE.pre.concat(args), { cwd: r.cwd, env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -607,6 +608,150 @@ async function runSide(b) {
     p.stdin.on('error', () => {});
     p.stdin.end(prompt);
   });
+}
+
+// ---------- 引用其他對話 (@) ----------
+// A clean, token-light view of any conversation, for the @ reference in the composer (自動／全文) and for the
+// read_session / search_sessions tools (session-mcp.js) every claude run here gets. Only what people said and what
+// Claude answered; tool calls shrink to one line, tool output / thinking are left out. Read-only.
+const REF_MCP = 'sessions'; // MCP server name → tools mcp__sessions__read_session / mcp__sessions__search_sessions
+const REF_TOOLS = ['read_session', 'search_sessions'].map(t => `mcp__${REF_MCP}__${t}`);
+const REF_MAX_CHARS = 60000; // one read_session answer at most (≈ 15–60k tokens); more → ask for a range
+function estTokens(s) { // rough: CJK ≈ 1 token per character, everything else ≈ 4 characters per token
+  let cjk = 0; for (const ch of s) if (ch.codePointAt(0) >= 0x2e80) cjk++;
+  return Math.ceil(cjk + (s.length - cjk) / 4);
+}
+function refToolLine(b) {
+  const i = b.input || {};
+  const what = i.description || i.command || i.file_path || i.path || i.pattern || i.url || i.query || i.prompt || i.subject || '';
+  return `[工具 ${b.name}${what ? '：' + String(what).replace(/\s+/g, ' ').slice(0, 120) : ''}]`;
+}
+const refCache = new Map(); // file -> { mtimeMs, size, rounds }
+// the conversation as rounds: each round = one message of the user + everything Claude did/said until the next one
+async function refRounds(fp) {
+  const st = await fsp.stat(fp);
+  const c = refCache.get(fp);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.rounds;
+  const { messages } = await loadTranscript(fp);
+  const rounds = []; let cur = null;
+  const add = (who, text) => { if (!cur) { cur = { user: '', parts: [] }; rounds.push(cur); } cur.parts.push({ who, text }); };
+  for (const m of messages) {
+    if (m.role === 'system') { add('系統', m.text); continue; }
+    if (m.role === 'task') { for (const n of m.notes || []) add('系統', `[背景工作 ${n.status || ''}：${String(n.summary || '').slice(0, 200)}]`); continue; }
+    const texts = [];
+    for (const b of m.blocks) {
+      if (b.type === 'text') texts.push(b.text);
+      else if (b.type === 'tool_use') texts.push(refToolLine(b));
+      else if (b.type === 'file') texts.push(`[附件：${b.name}]`);
+      else if (b.type === 'image') texts.push('[圖片]');
+    }
+    if (!texts.length) continue; // tool results / thinking only
+    if (m.role === 'user') {
+      cur = { user: texts.join('\n'), parts: [] }; rounds.push(cur);
+      cur.parts.push({ who: '使用者', text: cur.user });
+    } else {
+      const last = cur && cur.parts[cur.parts.length - 1];
+      if (last && last.who === 'Claude') last.text += '\n' + texts.join('\n'); else add('Claude', texts.join('\n'));
+    }
+  }
+  refCache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, rounds });
+  return rounds;
+}
+function refRoundText(r, i) { return `## 第 ${i + 1} 輪\n` + r.parts.map(p => `[${p.who}] ${p.text}`).join('\n\n'); }
+// session id, or an unambiguous prefix of one (agents often keep only the first 8 characters)
+async function refResolve(idOrPrefix) {
+  const q = String(idOrPrefix || '').trim().toLowerCase();
+  if (!/^[0-9a-f-]{4,36}$/.test(q)) throw new Error('session_id 格式不對：' + idOrPrefix);
+  const list = await listSessions();
+  const hits = list.filter(s => s.id === q || s.id.startsWith(q));
+  if (!hits.length) throw new Error('找不到這個對話：' + idOrPrefix);
+  if (hits.length > 1 && !hits.some(s => s.id === q)) throw new Error('有多個對話符合「' + idOrPrefix + '」，請給完整的 session_id');
+  return hits.find(s => s.id === q) || hits[0];
+}
+const fmtTs = ms => { const d = new Date(ms); return isNaN(d) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+function refHeader(s, n) {
+  return `# 對話：${s.title}\nsession_id：${s.id}｜資料夾：${s.cwd || '(未知)'}｜共 ${n} 輪｜最後更新：${fmtTs(s.updatedAt)}${s.running ? '｜⚠ 這個對話正在執行中，內容可能還在增加' : ''}`;
+}
+// opts: { from, to } (1-based round numbers) | { last } | { full: true } | nothing = outline + last 3 rounds
+async function refRead(idOrPrefix, opts = {}) {
+  const s = await refResolve(idOrPrefix);
+  const fp = await findFile(s.id);
+  if (!fp) throw new Error('這個對話還沒有內容');
+  const rounds = await refRounds(fp), n = rounds.length;
+  const head = refHeader(s, n);
+  if (opts.full) {
+    const text = head + '\n\n' + rounds.map(refRoundText).join('\n\n');
+    return { session: s, rounds: n, text, tokens: estTokens(text) };
+  }
+  let from, to, outline = false;
+  const int = v => (v == null || v === '' ? null : Math.trunc(Number(v)));
+  if (int(opts.from) != null || int(opts.to) != null) { from = Math.max(1, int(opts.from) || 1); to = Math.min(n, int(opts.to) || n); }
+  else { const last = Math.max(1, int(opts.last) || 3); from = Math.max(1, n - last + 1); to = n; outline = int(opts.last) == null; }
+  const parts = [head];
+  if (outline && n > to - from + 1) // the default view: what every round was about, then the last rounds in full
+    parts.push('### 各輪開頭（要看哪一段，用 from / to 指定輪數）\n' + rounds.map((r, i) => `${i + 1}. ${(r.user || '(無使用者訊息)').replace(/\s+/g, ' ').slice(0, 80)}`).join('\n'));
+  let body = '', cut = 0;
+  for (let i = from - 1; i < to; i++) {
+    const t = refRoundText(rounds[i], i);
+    if (body && body.length + t.length > REF_MAX_CHARS) { cut = i + 1; break; }
+    body += (body ? '\n\n' : '') + (t.length > REF_MAX_CHARS ? t.slice(0, REF_MAX_CHARS) + '\n…(這一輪太長，已截斷)' : t);
+  }
+  if (n) parts.push(body);
+  if (cut) parts.push(`…(內容太長，只到第 ${cut - 1} 輪；用 from=${cut} 繼續讀)`);
+  if (!n) parts.push('(這個對話沒有可讀的內容)');
+  const text = parts.join('\n\n');
+  return { session: s, rounds: n, text, tokens: estTokens(text) };
+}
+// the user's own messages of a conversation (short, and what best tells what it was about), cached per file
+const refPromptCache = new Map(); // file -> { mtimeMs, size, text }
+async function refPrompts(fp) {
+  let st; try { st = await fsp.stat(fp); } catch { return ''; }
+  const c = refPromptCache.get(fp);
+  if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) return c.text;
+  let text = '';
+  try { text = (await refRounds(fp)).map(r => r.user).filter(Boolean).join('\n').slice(0, 300000); } catch {}
+  refPromptCache.set(fp, { mtimeMs: st.mtimeMs, size: st.size, text });
+  return text;
+}
+// Search done here, not by the agent: (1) the caller's own folder first, (2) titles and folder names,
+// (3) only then the user's messages. Returns a few candidates with a snippet — a few hundred tokens.
+async function refSearch(query, { cwd, exclude, limit } = {}) {
+  const terms = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+  const here = cwd ? path.resolve(cwd).toLowerCase() : null;
+  const max = Math.min(10, Math.max(1, Number(limit) || 5));
+  const cands = [];
+  for (const s of await listSessions()) {
+    if (s.id === exclude || s.scratch) continue;
+    const same = here && s.cwd && path.resolve(s.cwd).toLowerCase() === here;
+    const title = String(s.title || '').toLowerCase(), folder = baseOf(s.cwd).toLowerCase(), cwdL = String(s.cwd || '').toLowerCase();
+    let score = same ? 3 : 0, snippet = '', matched = 0;
+    if (terms.length) {
+      let prompts = null;
+      for (const t of terms) {
+        let hit = false;
+        if (title.includes(t)) { score += 6; hit = true; }
+        if (folder.includes(t)) { score += 4; hit = true; } else if (cwdL.includes(t)) { score += 2; hit = true; }
+        if (!hit) { // (3) the user's own messages
+          if (prompts == null) { const fp = await findFile(s.id); prompts = fp ? await refPrompts(fp) : ''; }
+          const i = prompts.toLowerCase().indexOf(t);
+          if (i >= 0) { score += 2; hit = true; if (!snippet) snippet = prompts.slice(Math.max(0, i - 40), i + 60).replace(/\s+/g, ' '); }
+        }
+        if (hit) matched++;
+      }
+      if (!matched) continue;
+      score += matched === terms.length ? 5 : 0;
+    } else if (!same) continue; // no query: the conversations of this folder, newest first
+    cands.push({ s, score, snippet });
+  }
+  cands.sort((a, b) => b.score - a.score || b.s.updatedAt - a.s.updatedAt);
+  return cands.slice(0, max).map(({ s, snippet }) => ({ id: s.id, title: s.title, folder: s.cwd, updated: fmtTs(s.updatedAt), running: s.running, snippet }));
+}
+function baseOf(p) { return String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''; }
+// --mcp-config for a claude run in session `sid`: session-mcp.js talks back to this server (token read from data/)
+function refMcpArgs(sid, cwd) {
+  const cfg = { mcpServers: { [REF_MCP]: { type: 'stdio', command: process.execPath, args: [path.join(APP_DIR, 'session-mcp.js')],
+    env: { CLICTRL_PORT: String(PORT), CLICTRL_SID: sid || '', CLICTRL_CWD: cwd || '' } } } };
+  return ['--mcp-config', JSON.stringify(cfg), '--allowedTools', ...REF_TOOLS];
 }
 
 // A turn starts (our message, or claude reporting a finished background task on its own) / ends (its result).
@@ -1602,6 +1747,16 @@ const server = http.createServer(async (req, res) => {
         openConsole(cwd, exists ? `claude --resume ${id}` : 'claude', await ACC.env(sessAcct(id)));
         return json(res, 200, { ok: true });
       }
+    }
+    // 引用其他對話：/api/ref/read?id=&from=&to=&last=&full=1　/api/ref/search?q=&cwd=&exclude=&limit=
+    if (p === '/api/ref/read' && M === 'GET') {
+      const q = k => u.searchParams.get(k);
+      const r = await refRead(q('id'), { from: q('from'), to: q('to'), last: q('last'), full: q('full') === '1' });
+      return json(res, 200, { id: r.session.id, title: r.session.title, cwd: r.session.cwd, updatedAt: r.session.updatedAt, rounds: r.rounds, tokens: r.tokens, text: r.text });
+    }
+    if (p === '/api/ref/search' && M === 'GET') {
+      const q = k => u.searchParams.get(k);
+      return json(res, 200, { results: await refSearch(q('q'), { cwd: q('cwd') ? normPath(q('cwd')) : null, exclude: q('exclude'), limit: q('limit') }) });
     }
     if (p === '/api/pick-folder' && M === 'POST') { const b = await readBody(req); return json(res, 200, { path: await pickFolder(normPath(b.initial)) }); }
     if (p === '/api/pick-file' && M === 'POST') { const b = await readBody(req); return json(res, 200, { path: await pickFile(normPath(b.initial)) }); }
