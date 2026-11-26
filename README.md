@@ -18,6 +18,16 @@
 
 需求：Node.js 18 以上（目前是 v26）、已安裝並登入的 `claude` CLI、Edge 或 Chrome。
 
+### macOS
+
+| 方式 | 說明 |
+|---|---|
+| 雙擊 `start-mac.command` | 相當於 `start.vbs`：背景啟動伺服器並開啟 App 視窗（Chrome／Edge／Brave／Chromium 的 `--app` 視窗，都沒有就用預設瀏覽器）。 |
+| `./start-mac.command --debug` | 相當於 `start-debug.cmd`：前景執行、不會自動結束。 |
+| `./create-mac-app.sh` | 相當於 `create-shortcut.ps1`：在 `~/Applications` 建立「Claude CLI Controller.app」，可以從 Launchpad／Spotlight 開啟或拖到 Dock。 |
+
+Mac 上的差異：選資料夾／檔案用 macOS 的選擇視窗；刪除的對話移到**垃圾桶**（可「放回原處」）；「在終端機開啟」和登入用 Terminal.app；「開啟資料夾」用 Finder；副帳號 token 用存在「鑰匙圈」裡的金鑰加密（取代 Windows DPAPI，同樣只能在這台 Mac、這個使用者下解密）。工作列小圓點是 Windows 專用，Mac 上沒有。
+
 ## 功能
 
 - **左側 Session 列表**：自動讀取 `~/.claude/projects` 底下**所有** CLI 對話（包含以前在 PowerShell 開的）。搜尋框下方有兩個各佔一半的按鈕：**「來源：…」切換對話來源**、**「排序：…」切換排列方式**（**依資料夾**、**依時間分段**（今天／昨天／過去 7 天…）、**時間排序**：不分段、最新在最上面、標題下方顯示資料夾名稱），每按一次循環切下一種。也可以搜尋、釘選、重新命名、封存、刪除。右鍵選單還可以「在 PowerShell 開啟」(`claude --resume <id>`)、開啟資料夾、複製 Session ID。

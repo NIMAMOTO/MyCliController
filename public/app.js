@@ -1,4 +1,7 @@
 'use strict';
+// 平台：Mac 上用「垃圾桶／終端機」，路徑用 / 分隔
+const IS_MAC = /Mac/i.test(navigator.platform || navigator.userAgent);
+const TRASH = IS_MAC ? '垃圾桶' : '資源回收筒', TRASH_FULL = IS_MAC ? '垃圾桶' : 'Windows 資源回收筒', TERM_APP = IS_MAC ? '終端機' : 'PowerShell';
 // ---------- bootstrap ----------
 const qs = new URLSearchParams(location.search);
 let TOKEN = qs.get('t') || localStorage.getItem('cc_token') || '';
@@ -370,7 +373,7 @@ function webNormPath(raw) {
   if (/^file:\/\//i.test(v)) {
     v = v.replace(/[?#].*$/, ''); // 只送檔案本身：去掉 ?query／#錨點
     try { v = decodeURIComponent(v); } catch {}
-    v = v.replace(/^file:\/\/(localhost)?\/?/i, '').replace(/\//g, '\\');
+    v = IS_MAC ? v.replace(/^file:\/\/(localhost)?/i, '') : v.replace(/^file:\/\/(localhost)?\/?/i, '').replace(/\//g, '\\');
   }
   return v;
 }
@@ -523,7 +526,7 @@ async function wsRefreshSession(s) {
   if (!grp) { toast('原地刷新只能用在工作群裡的對話'); return; }
   if (Object.keys(ws.vcards).length) { toast('專注模式同時只能有一張空白卡片，先用掉或刪掉它才能原地刷新'); return; }
   if (S.running.has(s.id)) { toast('這個對話正在執行，請先按停止再刷新'); return; }
-  if (!confirm(`原地刷新「${dispTitle(s)}」？\n\n這個對話會被刪除（紀錄移到 Windows 資源回收筒），並在同一個位置換成一張同名的空白卡片，第一句話送出才會變成新的對話。`)) return;
+  if (!confirm(`原地刷新「${dispTitle(s)}」？\n\n這個對話會被刪除（紀錄移到 ${TRASH_FULL}），並在同一個位置換成一張同名的空白卡片，第一句話送出才會變成新的對話。`)) return;
   try { await api('DELETE', `/api/sessions/${s.id}`); } catch (e) { toast('刷新失敗: ' + e.message, 6000); return; }
   const vid = 'v' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
   ws.vcards[grp.id] = { vid, name: s.title };
@@ -534,7 +537,7 @@ async function wsRefreshSession(s) {
   let first = true;
   for (const p of panesOn()) if (paneShows(p, s.id)) withPane(p, () => { newDraft(S.focusCwd, first ? vid : undefined); first = false; }); // 正在看它的視窗：換成這張空白卡片
   wsSave(); loadSessions().catch(() => {});
-  toast('已刷新：原位置換成同名的空白卡片（舊對話在資源回收筒）');
+  toast('已刷新：原位置換成同名的空白卡片（舊對話在' + TRASH + '）');
 }
 function wgroupMenu(g, x, y) {
   showMenu(x, y, [
@@ -743,7 +746,7 @@ function folderMenu(cwd, x, y) {
 }
 // 複製本地絕對路徑（Windows 格式，例如 C:\Users\…\Project）
 function copyPath(p) {
-  const s = String(p || '').replace(/\//g, '\\');
+  const s = IS_MAC ? String(p || '') : String(p || '').replace(/\//g, '\\');
   navigator.clipboard.writeText(s).then(() => toast('已複製 ' + s), () => { prompt('無法自動複製，請手動複製：', s); });
 }
 function groupMenu(fg, x, y) {
@@ -891,7 +894,7 @@ async function deleteSelected() {
   const names = go.slice(0, 12).map(s => '・' + dispTitle(s).slice(0, 50)).join('\n') + (go.length > 12 ? `\n…還有 ${go.length - 12} 個` : '');
   const desk = go.some(s => s.source === 'desktop') ? '\n\n⚠ 其中有桌面版開的對話。刪除後，桌面版裡的這些對話也會打不開。' : '';
   const skip = busy.length ? `\n\n（有 ${busy.length} 個正在執行，不會刪除）` : '';
-  if (!confirm(`刪除這 ${go.length} 個對話？\n\n${names}\n\n對話紀錄會移到 Windows 資源回收筒，需要的話還可以從那裡還原。${desk}${skip}`)) return;
+  if (!confirm(`刪除這 ${go.length} 個對話？\n\n${names}\n\n對話紀錄會移到 ${TRASH_FULL}，需要的話還可以從那裡還原。${desk}${skip}`)) return;
   let ok = 0; const fail = [];
   for (const s of go) {
     try {
@@ -902,7 +905,7 @@ async function deleteSelected() {
   }
   SEL.ids.clear(); SEL.anchor = null; SEL.fk = null;
   renderSidebar();
-  toast(`已刪除 ${ok} 個對話（在資源回收筒）` + (fail.length ? `；${fail.length} 個失敗：${fail.join('；')}` : '') + (busy.length ? `；${busy.length} 個執行中未刪除` : ''), fail.length ? 10000 : 5000);
+  toast(`已刪除 ${ok} 個對話（在${TRASH}）` + (fail.length ? `；${fail.length} 個失敗：${fail.join('；')}` : '') + (busy.length ? `；${busy.length} 個執行中未刪除` : ''), fail.length ? 10000 : 5000);
 }
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && SEL.ids.size) selClear(); });
 function startRename(s) {
@@ -935,7 +938,7 @@ function sessionMenu(s, x, y) {
     [inR ? '✕ 取消右側分割' : '⫽ 放到右側分割視窗', () => (inR ? closeRight() : openRight(s.id))],
     [s.pinned ? '取消釘選' : '📌 釘選', () => patch(s.id, { pinned: !s.pinned })],
     [s.hidden ? '↩ 取消封存' : '🗄 封存', () => archiveSession(s)],
-    ['⌨ 在 PowerShell 開啟', () => api('POST', `/api/sessions/${s.id}/terminal`).catch(e => toast(e.message))],
+    ['⌨ 在 ' + TERM_APP + ' 開啟', () => api('POST', `/api/sessions/${s.id}/terminal`).catch(e => toast(e.message))],
     ['📂 開啟資料夾', () => reveal(s.cwd)],
     ['⧉ 複製 Session ID', () => { navigator.clipboard.writeText(s.id); toast('已複製 ' + s.id); }],
     ['🗑 刪除…', () => deleteSessionUI(s), 'danger'],
@@ -950,12 +953,12 @@ function archiveSession(s) {
 async function deleteSessionUI(s) {
   if (S.running.has(s.id)) { toast('這個對話正在執行，請先按停止再刪除'); return; }
   const warn = s.source === 'desktop' ? '\n\n⚠ 這是桌面版開的對話。刪除後，桌面版裡的這個對話也會打不開。' : '';
-  if (!confirm(`刪除對話「${s.title}」？\n\n對話紀錄會移到 Windows 資源回收筒，需要的話還可以從那裡還原。${warn}`)) return;
+  if (!confirm(`刪除對話「${s.title}」？\n\n對話紀錄會移到 ${TRASH_FULL}，需要的話還可以從那裡還原。${warn}`)) return;
   try { await api('DELETE', `/api/sessions/${s.id}`); }
   catch (e) { toast('刪除失敗: ' + e.message, 6000); return; }
   for (const p of panesOn()) if (paneShows(p, s.id)) withPane(p, () => newDraft(s.cwd));
   S.sessions = S.sessions.filter(x => x.id !== s.id); renderSidebar();
-  toast('已刪除（在資源回收筒）');
+  toast('已刪除（在' + TRASH + '）');
 }
 function showMenu(x, y, items) {
   const m = $('#menu'); m.innerHTML = '';
@@ -2096,7 +2099,7 @@ function renderAcctAlert() {
   const sw = others.length ? el('button', { class: 'btn small', title: '切換到可以用的帳號', onclick: () => switchAccount(others[0].id) }, '切到' + acctKind(others[0]) + '｜' + others[0].label) : null;
   const msg = { loggedOut: '主帳號：CLI 尚未登入', invalid: `副帳號「${x.label}」token 失效`, limited: `${acctName(x)}額度用完（${(x.status.text.split('・')[1] || '').trim()}）` }[x.status.code] || x.status.text;
   box.append(el('span', { class: 'aamsg', title: msg }, msg), el('span', { class: 'grow' }),
-    x.status.code === 'loggedOut' ? el('button', { class: 'btn small primary', title: '開一個 PowerShell 視窗執行 claude auth login', onclick: doLogin }, '登入') : null,
+    x.status.code === 'loggedOut' ? el('button', { class: 'btn small primary', title: '開一個 ' + TERM_APP + ' 視窗執行 claude auth login', onclick: doLogin }, '登入') : null,
     x.status.code === 'invalid' ? el('button', { class: 'btn small', onclick: openSettings }, '設定') : null, sw);
   box.hidden = false;
 }
@@ -2147,12 +2150,12 @@ function accountRows() {
     : el('button', { class: 'btn small', title: '之後新開的對話用這個帳號（已經開的對話不受影響）', onclick: () => setDefaultAccount(id) }, '設為新對話預設');
   const subs = acctList().filter(y => y.kind === 'sub');
   const rows = [
-    el('div', { class: 'acctsec' }, '主帳號（CLI 登入）', el('span', { class: 'muted small' }, '和 PowerShell 裡的 claude 是同一個登入；在任何終端機登入／登出或換帳號，這裡都會自動跟著更新')),
+    el('div', { class: 'acctsec' }, '主帳號（CLI 登入）', el('span', { class: 'muted small' }, '和 ' + TERM_APP + ' 裡的 claude 是同一個登入；在任何終端機登入／登出或換帳號，這裡都會自動跟著更新')),
     el('div', { class: 'setrow' },
       el('div', { class: 'setlabel' }, el('span', { class: 'acctkind main' }, '主'), ' ', au.loggedIn ? (au.email || '已登入') : '尚未登入', ' ', acctBadge(main),
         au.loggedIn ? el('div', { class: 'muted small' }, [au.orgName, au.subscriptionType].filter(Boolean).join(' · ')) : null),
       el('button', { class: 'btn icon small', title: '重新檢查登入狀態', onclick: () => recheckAuth() }, ico('refresh', 13)),
-      el('button', { class: 'btn small' + (au.loggedIn ? '' : ' primary'), title: '開一個 PowerShell 視窗執行 claude auth login（換主帳號也是用這個）', onclick: doLogin }, au.loggedIn ? '換帳號' : '登入'),
+      el('button', { class: 'btn small' + (au.loggedIn ? '' : ' primary'), title: '開一個 ' + TERM_APP + ' 視窗執行 claude auth login（換主帳號也是用這個）', onclick: doLogin }, au.loggedIn ? '換帳號' : '登入'),
       subs.length ? useBtn('default') : null),
     el('div', { class: 'acctsec' }, '副帳號（token）', el('span', { class: 'muted small' }, '用 claude setup-token 產生的長效 token，只存在這台電腦（加密），不影響主帳號的登入；額度不夠時切過去接著聊')),
   ];
@@ -2182,9 +2185,9 @@ function accountRows() {
   };
   rows.push(el('div', { class: 'acctform' },
     el('ol', null,
-      el('li', null, '按「開啟 setup-token 視窗」，會開一個 PowerShell 執行 ', el('code', null, 'claude setup-token'), '。'),
+      el('li', null, '按「開啟 setup-token 視窗」，會開一個 ' + TERM_APP + ' 執行 ', el('code', null, 'claude setup-token'), '。'),
       el('li', null, '它會打開瀏覽器：請確認瀏覽器登入的是', el('b', null, '要新增的那個帳號'), '（不是的話先在 claude.ai 換帳號，或把網址貼到無痕視窗），然後按授權。'),
-      el('li', null, 'PowerShell 會印出一串 ', el('code', null, 'sk-ant-oat01-'), ' 開頭的 token，複製貼到下面。這個 token 只會加密存在這台電腦，不會影響主帳號的登入。')),
+      el('li', null, TERM_APP + ' 會印出一串 ', el('code', null, 'sk-ant-oat01-'), ' 開頭的 token，複製貼到下面。這個 token 只會加密存在這台電腦，不會影響主帳號的登入。')),
     el('div', { class: 'acctbtns' }, el('button', { class: 'btn small', onclick: () => api('POST', '/api/accounts/setup-token').catch(e => toast(e.message)) }, '開啟 setup-token 視窗')),
     el('label', { class: 'field' }, '副帳號名稱', lab),
     el('label', { class: 'field' }, 'Token', tok),
@@ -2331,7 +2334,7 @@ $('#vFit').onclick = () => { const b = $('#vBody'); b.classList.toggle('actual')
 $('#vReveal').onclick = () => {
   if (!vCur || !vCur.filePath) return;
   let p = vCur.filePath;
-  if (!/^[a-zA-Z]:[\\/]|^\\\\|^\//.test(p) && S.cwd) p = S.cwd.replace(/[\\/]$/, '') + '\\' + p;
+  if (!/^[a-zA-Z]:[\\/]|^\\\\|^\//.test(p) && S.cwd) p = S.cwd.replace(/[\\/]$/, '') + (IS_MAC ? '/' : '\\') + p;
   reveal(p);
 };
 (function splitter() {

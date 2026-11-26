@@ -9,6 +9,8 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn, execFile, execFileSync } = require('child_process');
 
+const IS_WIN = process.platform === 'win32';
+const IS_MAC = process.platform === 'darwin';
 const PORT = Number(process.env.CLICTRL_PORT) || 47821;
 const APP_DIR = __dirname;
 const DATA_DIR = path.join(APP_DIR, 'data');
@@ -40,7 +42,16 @@ function freshPath() {
 }
 function findClaude() {
   if (process.env.CLAUDE_BIN) return { bin: process.env.CLAUDE_BIN, pre: [] };
-  if (process.platform !== 'win32') return { bin: 'claude', pre: [] };
+  if (!IS_WIN) {
+    // Launched from Finder / an .app, PATH is only /usr/bin:/bin:… — add the usual install places of claude and node.
+    const home = os.homedir();
+    const extra = [path.join(home, '.local', 'bin'), path.join(home, '.claude', 'local'), '/opt/homebrew/bin', '/usr/local/bin', path.dirname(process.execPath)];
+    const dirs = (process.env.PATH || '').split(':').filter(Boolean);
+    for (const d of extra) if (!dirs.includes(d)) dirs.push(d);
+    process.env.PATH = dirs.join(':');
+    for (const d of dirs) { const exe = path.join(d, 'claude'); try { fs.accessSync(exe, fs.constants.X_OK); return { bin: exe, pre: [] }; } catch {} }
+    return { bin: 'claude', pre: [] };
+  }
   const dirs = freshPath();
   process.env.PATH = dirs.join(';'); // also helps everything we spawn (claude's own tools, a restarted server)
   const home = os.homedir();
@@ -189,7 +200,7 @@ async function scanAll() {
   }
   for (const id of [...scanIndex.keys()]) if (!seen.has(id)) scanIndex.delete(id);
 }
-function isScratch(cwd) { return /[\\/]AppData[\\/]/i.test(cwd || ''); }
+function isScratch(cwd) { return /[\\/]AppData[\\/]/i.test(cwd || '') || /\/Library\/Application Support\/Claude\//.test(cwd || ''); }
 
 // ---------- Claude Desktop metadata (archived / deleted flags, titles) ----------
 // Desktop keeps one local_<id>.json per session (with cliSessionId, isArchived, title) and deleted_<cliId> markers.
@@ -199,6 +210,7 @@ function deskRoots() {
   const la = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const ra = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
   const roots = [path.join(ra, 'Claude', 'claude-code-sessions')];
+  if (IS_MAC) roots.push(path.join(os.homedir(), 'Library', 'Application Support', 'Claude', 'claude-code-sessions'));
   for (const [base, sub] of [[path.join(la, 'Claude-Data'), 'claude-code-sessions'], [path.join(la, 'Packages'), path.join('LocalCache', 'Roaming', 'Claude', 'claude-code-sessions')]]) {
     try { for (const d of fs.readdirSync(base)) if (/^claude/i.test(d)) roots.push(path.join(base, d, sub)); } catch {}
   }
@@ -783,7 +795,18 @@ function switchImpact(to) {
   }
   return { from: ACC.fullName(ACC.active()), to: ACC.fullName(to), target: ACC.status(to), runs: list };
 }
-function killTree(pid) { if (!pid) return; try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} }
+function killTree(pid) {
+  if (!pid) return;
+  if (IS_WIN) { try { spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} return; }
+  // POSIX: collect the whole tree first (children re-parent once their parent dies), then kill it
+  const all = [], walk = p => {
+    all.push(p);
+    let out = ''; try { out = execFileSync('pgrep', ['-P', String(p)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch {}
+    for (const c of out.split(/\s+/).filter(Boolean)) walk(Number(c));
+  };
+  walk(pid);
+  for (const p of all) { try { process.kill(p, 'SIGKILL'); } catch {} }
+}
 // Stop every claude we started, save the store, and end this process — used by the 關閉/重啟後端 buttons and by a
 // takeover. killTree detaches taskkill, so the tree is still taken down after process.exit returns.
 function hardExit() {
@@ -983,6 +1006,14 @@ setInterval(() => { const now = Date.now(); for (const r of Object.values(store.
 
 // ---------- OS helpers ----------
 function findBrowser() {
+  if (IS_MAC) {
+    const apps = ['Google Chrome.app/Contents/MacOS/Google Chrome', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      'Brave Browser.app/Contents/MacOS/Brave Browser', 'Chromium.app/Contents/MacOS/Chromium'];
+    const c = [];
+    for (const base of ['/Applications', path.join(os.homedir(), 'Applications')]) for (const a of apps) c.push(path.join(base, a));
+    return c.find(p => { try { return fs.existsSync(p); } catch { return false; } });
+  }
+  if (!IS_WIN) return null;
   const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', pf = process.env.ProgramFiles || 'C:\\Program Files', la = process.env.LOCALAPPDATA || '';
   const c = [path.join(pf86, 'Microsoft\\Edge\\Application\\msedge.exe'), path.join(pf, 'Microsoft\\Edge\\Application\\msedge.exe'),
     path.join(la, 'Microsoft\\Edge\\Application\\msedge.exe'), path.join(pf, 'Google\\Chrome\\Application\\chrome.exe'),
@@ -1011,6 +1042,19 @@ function applyWindowScheme() {
 // 對話內容都在伺服器，重開不會掉；只有輸入框裡還沒送出的草稿會不見。
 function reopenWindow() {
   const profile = path.join(DATA_DIR, 'browser-profile');
+  if (!IS_WIN) {
+    // ask every browser process of this profile to quit (SIGTERM = normal quit), force after 6 s, then reopen
+    const pids = () => { try { return execFileSync('pgrep', ['-f', '--user-data-dir=' + profile], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).split(/\s+/).filter(Boolean).map(Number); } catch { return []; } };
+    for (const p of pids()) { try { process.kill(p, 'SIGTERM'); } catch {} }
+    const until = Date.now() + 6000;
+    const tick = () => {
+      const left = pids();
+      if (left.length && Date.now() < until) return setTimeout(tick, 200);
+      for (const p of left) { try { process.kill(p, 'SIGKILL'); } catch {} }
+      setTimeout(openWindow, 400);
+    };
+    return tick();
+  }
   const ps = `
 $ProgressPreference = 'SilentlyContinue'
 $prof = $env:CC_PROFILE
@@ -1030,8 +1074,28 @@ function openWindow() {
   const b = findBrowser();
   if (b) applyWindowScheme();
   if (b) spawn(b, ['--app=' + url, '--user-data-dir=' + path.join(DATA_DIR, 'browser-profile'), '--window-size=1400,900', '--no-first-run', '--no-default-browser-check', '--disable-features=Translate'], { detached: true, stdio: 'ignore' }).unref();
-  else spawn('cmd.exe', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  else if (IS_WIN) spawn('cmd.exe', ['/c', 'start', '""', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+  else spawn(IS_MAC ? 'open' : 'xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
 }
+// macOS: run an AppleScript; resolves with its stdout (trimmed), or null when cancelled / failed
+function osa(script, env) {
+  return new Promise(resolve => execFile('osascript', ['-e', script], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 0 },
+    (err, out) => resolve(err ? null : (String(out || '').trim() || null))));
+}
+const osaPick = (kind, prompt, initial) => osa(`
+set p to "${prompt}"
+set initDir to system attribute "CC_INIT"
+activate
+try
+  if initDir is not "" then
+    set r to (choose ${kind} with prompt p default location (POSIX file initDir))
+  else
+    set r to (choose ${kind} with prompt p)
+  end if
+  return POSIX path of r
+on error
+  return ""
+end try`, { CC_INIT: initial && fs.existsSync(initial) ? initial : '' }).then(p => p ? (p.length > 1 ? p.replace(/\/$/, '') : p) : null);
 function psEncoded(script) { return Buffer.from(script, 'utf16le').toString('base64'); }
 // 工作列圖示上的小圓點：黃＝有對話在等你回答、藍＝有對話跑完還沒看（數字是對話數）。前端算好數字後傳來，交給常駐的 PowerShell
 // 小幫手（taskbar-badge.ps1）處理：它把這個 App 視窗的圖示換成「原圖示＋圓點」，黃色增加時工作列按鈕還會閃爍。
@@ -1058,6 +1122,7 @@ function pickFolder(initial) {
   // The real Windows folder picker (IFileOpenDialog with FOS_PICKFOLDERS): select a folder and press 選擇資料夾, or press it
   // with nothing selected to take the folder you are currently looking at. (The old OpenFileDialog "Folder Selection"
   // trick made Open walk into a sub-folder instead of returning.)
+  if (IS_MAC) return osaPick('folder', '選擇工作資料夾', initial);
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1128,6 +1193,7 @@ $w.Close()`;
   });
 }
 function pickFile(initial) {
+  if (IS_MAC) return osaPick('file of type {"public.html", "public.svg-image"}', '選擇要瀏覽的網頁檔案', initial);
   const ps = `
 Add-Type -AssemblyName System.Windows.Forms
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -1147,6 +1213,17 @@ $w.Close()`;
 }
 // Move files/folders to the Windows Recycle Bin (recoverable), not a permanent delete.
 function toRecycleBin(paths) {
+  if (!IS_WIN) return new Promise((resolve, reject) => {
+    // macOS 14+ has /usr/bin/trash; older systems go through Finder. Both move to the Trash (Finder's 「放回原處」 works).
+    const done = (err, stderr) => {
+      const left = paths.filter(p => fs.existsSync(p));
+      if (left.length) reject(new Error('無法移到垃圾桶: ' + left.join(', ') + (stderr ? '\n' + String(stderr).trim() : '')));
+      else resolve();
+    };
+    if (fs.existsSync('/usr/bin/trash')) return execFile('/usr/bin/trash', paths, { timeout: 60000 }, (e, o, se) => done(e, se));
+    const list = paths.map(p => `POSIX file ${JSON.stringify(p)}`).join(', ');
+    execFile('osascript', ['-e', `tell application "Finder" to delete {${list}}`], { timeout: 60000 }, (e, o, se) => done(e, se));
+  });
   const ps = `
 Add-Type -AssemblyName Microsoft.VisualBasic
 $paths = $env:CC_PATHS | ConvertFrom-Json
@@ -1182,6 +1259,20 @@ async function deleteSession(id) {
   return { deleted: targets };
 }
 function openConsole(cwd, command, env = cleanEnv()) {
+  if (IS_MAC) {
+    // Terminal.app does not inherit our environment (a sub account's token lives there), so write a one-shot
+    // .command script (owner-only) that sets it up, deletes itself, and runs the command. Only fixed strings + a UUID.
+    const q = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+    const keep = ['PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'];
+    const lines = ['#!/bin/zsh', `rm -f -- "$0"`, `cd ${q(cwd)} || exit 1`];
+    for (const k of keep) { if (env[k] != null) lines.push(`export ${k}=${q(env[k])}`); else lines.push(`unset ${k}`); }
+    lines.push(command, 'exec "${SHELL:-/bin/zsh}" -l');
+    const dir = path.join(DATA_DIR, 'term'); fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const f = path.join(dir, crypto.randomUUID() + '.command');
+    fs.writeFileSync(f, lines.join('\n') + '\n', { mode: 0o700 });
+    spawn('open', ['-a', 'Terminal', f], { detached: true, stdio: 'ignore' }).unref();
+    return;
+  }
   // `start` gives the PowerShell window its own visible console. Only fixed strings + a UUID go on the command line.
   spawn('cmd.exe', [`/c start "Claude" powershell.exe -NoExit -Command "${command}"`], { cwd, windowsVerbatimArguments: true, windowsHide: true, detached: true, stdio: 'ignore', env }).unref();
 }
@@ -1233,10 +1324,11 @@ try {
 } catch (e) { log('cannot watch', CLAUDE_DIR, e.message); }
 setInterval(() => { if (clients.size) refreshAuth(); }, 5 * 60000);
 function normPath(p) {
-  p = String(p || '').trim().replace(/^file:\/\/\/?/i, '');
+  p = String(p || '').trim().replace(IS_WIN ? /^file:\/\/\/?/i : /^file:\/\/(localhost)?/i, '');
   try { p = decodeURIComponent(p); } catch {}
-  const m = p.match(/^\/([a-zA-Z])\/(.*)$/); // git-bash style /c/Users/...
+  const m = IS_WIN && p.match(/^\/([a-zA-Z])\/(.*)$/); // git-bash style /c/Users/...
   if (m) p = m[1] + ':\\' + m[2];
+  if (!IS_WIN && p.startsWith('~/')) p = path.join(os.homedir(), p.slice(2));
   return p;
 }
 
@@ -1303,8 +1395,8 @@ async function serveLocalHtml(p, req, res) {
   try { tok = decodeURIComponent(i < 0 ? rest : rest.slice(0, i)); raw = i < 0 ? '' : decodeURIComponent(rest.slice(i + 1)); } catch { res.writeHead(400); return res.end('bad path'); }
   if (tok !== TOKEN) { res.writeHead(401); return res.end('unauthorized'); }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); return res.end(); }
-  const fp = path.resolve(raw.replace(/\//g, '\\'));
-  if (!/^[a-zA-Z]:\\/.test(fp)) { res.writeHead(404); return res.end('not found'); } // 只收磁碟機的絕對路徑（不收網路路徑 \\host）
+  const fp = IS_WIN ? path.resolve(raw.replace(/\//g, '\\')) : path.resolve('/' + raw.replace(/^\/+/, ''));
+  if (IS_WIN && !/^[a-zA-Z]:\\/.test(fp)) { res.writeHead(404); return res.end('not found'); } // 只收磁碟機的絕對路徑（不收網路路徑 \\host）
   const type = LH_TYPES[path.extname(fp).toLowerCase()];
   if (!type) { res.writeHead(415); return res.end('unsupported type'); }
   let st; try { st = await fsp.stat(fp); } catch { res.writeHead(404); return res.end('not found'); }
@@ -1519,7 +1611,8 @@ const server = http.createServer(async (req, res) => {
     if (p === '/api/reveal' && M === 'POST') {
       const b = await readBody(req); const fp = path.resolve(normPath(b.path));
       if (!fs.existsSync(fp)) return json(res, 404, { error: '找不到: ' + fp });
-      if (fs.statSync(fp).isDirectory()) spawn('explorer.exe', [fp], { detached: true, stdio: 'ignore' }).unref();
+      if (IS_MAC) spawn('open', fs.statSync(fp).isDirectory() ? [fp] : ['-R', fp], { detached: true, stdio: 'ignore' }).unref();
+      else if (fs.statSync(fp).isDirectory()) spawn('explorer.exe', [fp], { detached: true, stdio: 'ignore' }).unref();
       else spawn('explorer.exe', ['/select,', fp], { detached: true, stdio: 'ignore' }).unref();
       return json(res, 200, { ok: true });
     }
@@ -1555,6 +1648,8 @@ process.on('uncaughtException', e => log('uncaught', e.stack || String(e)));
 // If it is idle, it is replaced right away (so a restart always runs the current code, with no waiting);
 // if a conversation is running there, it is left alone and we only open a window onto it.
 function portPid(port) {
+  if (!IS_WIN) return new Promise(resolve => execFile('lsof', ['-nP', `-iTCP@127.0.0.1:${port}`, '-sTCP:LISTEN', '-t'], { encoding: 'utf8' },
+    (err, out) => { const n = Number(String(out || '').trim().split(/\s+/)[0]); resolve(n || null); }));
   return new Promise(resolve => execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true, encoding: 'utf8' }, (err, out) => {
     const line = (out || '').split(/\r?\n/).find(l => new RegExp(`127\\.0\\.0\\.1:${port}\\s.*LISTENING`).test(l));
     resolve(line ? Number(line.trim().split(/\s+/).pop()) : null);
