@@ -41,14 +41,10 @@ const S = {
   stream: '', loading: false, pending: [], attachments: [], model: '', helloCount: 0, stick: true,
   collapsed: new Set(JSON.parse(ls('cc_collapsed') || '[]')),
 };
-// /btw floating side-chat window (see the bottom of this file for the logic)
-let btwPop = null, btwIn = null, btwAnchor = null, btwScale = 1;
-let btwPane = null;   // the pane the window is currently shown in (always the active pane's)
-let btwBusy = 0;      // how many btw answers are still streaming
-// 每個對話各自管理自己的 /btw：{ open: 小視窗是否開著, items: [{ q, state:'run'|'done', text, isError }], draft: 輸入框裡打到一半的字 }
-// 小視窗只有一個，永遠顯示「目前作用中那一格的對話」的內容；那個對話沒開著 /btw 就不顯示。切走再切回來，內容和開關都還在。
-const BTW = new Map();
-function btwSt(sid, make) { let st = BTW.get(sid); if (!st && make) { st = { open: false, items: [], draft: '' }; BTW.set(sid, st); } return st || null; }
+// /btw 順帶一提的狀態（邏輯在檔案最後；這裡先宣告，啟動時就會用到）
+const BTW = new Map(); // sid -> { wins: [W], loaded, loading }
+let btwSid = null, btwPane = null;
+const BTW_GEO = { slotPitch: 0, firstY: 0 };
 // ---------- panes ----------
 // The content area has one pane (L) or two side by side (L + R, 右側分割視窗). Each pane keeps its own session,
 // draft, transcript and scroll position. The rendering code below works on the globals S / T / tail: the state of
@@ -1110,10 +1106,10 @@ input.addEventListener('input', () => {
   if (c) { cmd.carry = null; openCmd(c[1]); } else if (cmd.open && cmd.carry == null) closeCmd();
   // "@keyword" before the caret opens the 引用其他對話 picker
   const r = !c && !m && refQueryAtCaret();
-  if (r) { if (!REF.open || REF.start !== r.start) openRef(r.q, r.start); else { REF.q = r.q; REF.idx = 0; renderRef(); } }
-  else if (REF.open) closeRef();
+  if (r) { if (!REF.open || REF.el !== input || REF.start !== r.start) openRef(r.q, r.start); else { REF.q = r.q; REF.idx = 0; renderRef(); } }
+  else if (REF.open && REF.el === input) closeRef();
 });
-input.addEventListener('blur', () => { if (REF.open) setTimeout(() => { if (document.activeElement !== input) closeRef(); }, 150); });
+input.addEventListener('blur', () => { if (REF.open && REF.el === input) setTimeout(() => { if (document.activeElement !== input) closeRef(); }, 150); });
 input.addEventListener('paste', e => {
   const files = [...(e.clipboardData && e.clipboardData.files || [])];
   if (files.length) { e.preventDefault(); files.forEach(addAttachment); }
@@ -2288,7 +2284,7 @@ function ipRepos() {
 }
 function ipShow(p) {
   ipEnsure();
-  if (btwPop && !btwPop.hidden) btwHide();   // 看圖 UI 和 /btw 互斥：開一個就關另一個
+  btwParkAll();   // 看圖 UI 和 /btw 互斥：展開中的順帶一提先縮到旁邊
   ipPane = p; ipPop.hidden = false; ipRepos(); ipFill();
 }
 function ipFill() {
@@ -2469,7 +2465,7 @@ function runAppCommand(name, arg) {
     case 'btw':
       if (S.draft || !S.cur) { toast('/btw 要在已經開始的對話裡使用'); return true; }
       // 客服式小視窗：送出 /btw 的瞬間跳出、答案不再插進對話。延後一拍再開，避開 send() 結束時對輸入框的 focus
-      setTimeout(() => { btwShow(); if (arg) runBtw(arg); }, 0);
+      setTimeout(() => { const sid = btwCurSid(), F = btwFocused(btwSt(sid, true)); if (F) { if (arg) btwAsk(sid, F, arg, [], []); F.ta.focus(); } else btwOpenNew(sid, arg); }, 0);
       return true;
     case 'usage': case 'context':
       if (arg) return false;
@@ -2579,7 +2575,7 @@ $('#btnCmds').onclick = () => {
 };
 document.addEventListener('mousedown', e => {
   if (cmd.open && !e.target.closest('#cmdPop') && !e.target.closest('#btnCmds') && e.target !== input) closeCmd();
-  if (REF.open && !e.target.closest('#refPop') && e.target !== input) closeRef();
+  if (REF.open && !e.target.closest('#refPop') && e.target !== REF.el) closeRef();
 });
 
 // ---------- @ 引用其他對話 ----------
@@ -2609,10 +2605,14 @@ function refCandidates() {
   return gs;
 }
 function folderKeyOf(p) { return String(p || '').replace(/[\\/]+$/, '').toLowerCase(); }
-function openRef(q, start) {
-  REF.open = true; REF.q = q; REF.start = start; REF.idx = 0;
+// el: the text box the @ was typed in (main input or a /btw window); add(at): where the picked reference goes
+function openRef(q, start, el = input, add = null) {
+  REF.open = true; REF.q = q; REF.start = start; REF.idx = 0; REF.el = el; REF.add = add;
   if (cmd.open) closeCmd();
   if (pop.open) closePop();
+  // the popup sits right above the text box it belongs to
+  const host = el === input ? $('#composer') : el.closest('.btwcomp');
+  if (host && $('#refPop').parentElement !== host) host.append($('#refPop'));
   $('#refPop').hidden = false;
   renderRef();
 }
@@ -2669,25 +2669,27 @@ function refKey(e) {
   return false;
 }
 // the "@keyword" right before the caret (an @ at the start or after a space / line break)
-function refQueryAtCaret() {
-  const pos = input.selectionStart ?? input.value.length;
-  const m = input.value.slice(0, pos).match(/(^|\s)@([^\s@]*)$/);
+function refQueryAtCaret(el = input) {
+  const pos = el.selectionStart ?? el.value.length;
+  const m = el.value.slice(0, pos).match(/(^|\s)@([^\s@]*)$/);
   return m ? { q: m[2], start: pos - m[2].length - 1 } : null;
 }
 function pickRef(s) {
   // take the "@keyword" out of the text; the reference becomes a chip in the attachment bar
-  const pos = input.selectionStart ?? input.value.length;
-  if (REF.start >= 0 && input.value[REF.start] === '@') {
-    input.value = input.value.slice(0, REF.start) + input.value.slice(pos);
-    input.selectionStart = input.selectionEnd = REF.start;
+  const el = REF.el || input, add = REF.add;
+  const pos = el.selectionStart ?? el.value.length;
+  if (REF.start >= 0 && el.value[REF.start] === '@') {
+    el.value = el.value.slice(0, REF.start) + el.value.slice(pos);
+    el.selectionStart = el.selectionEnd = REF.start;
   }
-  closeRef(); autosize(); input.focus();
-  if (S.attachments.some(a => a.kind === 'ref' && a.ref.id === s.id)) { toast('已經引用過這個對話'); return; }
+  closeRef(); el.dispatchEvent(new Event('input')); el.focus();
   const at = { kind: 'ref', ref: { id: s.id, title: s.title, cwd: s.cwd }, name: REF_NAME(s.title, s.id), mode: 'auto', bodyOk: true, info: null };
-  S.attachments.push(at); renderAttachments();
+  let redraw = renderAttachments;
+  if (add) { const r = add(at); if (!r) return; redraw = r; } // a /btw window: it keeps its own attachments (and says how to redraw them)
+  else { if (S.attachments.some(a => a.kind === 'ref' && a.ref.id === s.id)) { toast('已經引用過這個對話'); return; } S.attachments.push(at); renderAttachments(); }
   // how big 全文 would be (shown on the chip, so switching to it is an informed choice)
-  api('GET', `/api/ref/read?id=${s.id}&full=1`).then(r => { at.info = { rounds: r.rounds, tokens: r.tokens }; renderAttachments(); })
-    .catch(e => { at.info = { err: e.message }; renderAttachments(); });
+  api('GET', `/api/ref/read?id=${s.id}&full=1`).then(r => { at.info = { rounds: r.rounds, tokens: r.tokens }; redraw(); })
+    .catch(e => { at.info = { err: e.message }; redraw(); });
 }
 function refChipView(at) {
   const i = at.info;
@@ -3439,44 +3441,116 @@ updateFocusMarks();
   renderSidebar();
 })();
 
-// ---------- /btw 順帶一提：客服式浮動小視窗 ----------
-// 懸在右側對話區上方、靠左對齊到文字行首；答案只顯示在這裡，不會寫進對話，也不插進訊息串。
-// 開啟：打 /btw 送出、或按送出鈕左邊的 💬（會直接焦點到輸入欄）。再按一次 💬 或 ✕／Esc 關閉；
-// ⤢ 在「一半 / 三分之二」兩種高度間切換。綁在開啟時作用中的那個分割面板與 session。
-function btwEnsure() {
-  if (btwPop) return btwPop;
-  btwPop = el('div', { class: 'btw' + (btwScale === 2 ? ' btw-lg' : ''), id: 'btwPop', hidden: true },
-    el('div', { class: 'btwhd' },
-      el('span', { class: 'btwic' }, ico('msg', 14)), el('span', { class: 'btwtt', id: 'btwTitle' }, '順帶一提'),
-      el('button', { class: 'btn icon small', id: 'btwSize', title: '切換小視窗大小（一半 / 三分之二）' }, btwScale === 2 ? '½' : '⅔'),
-      el('button', { class: 'btn icon small', id: 'btwClose', title: '關閉 (Esc)' }, ico('x', 14))),
-    el('div', { class: 'btwthread', id: 'btwThread' }),
-    el('div', { class: 'btwrow' },
-      el('input', { id: 'btwInput', class: 'btwin', type: 'text', placeholder: '順帶問一個問題，Enter 送出（不會寫進對話）…' }),
-      el('button', { class: 'btn primary small', id: 'btwSendB', title: '送出 (Enter)' }, '送出')));
-  ($('#main') || document.body).append(btwPop);
-  btwIn = $('#btwInput');
-  btwIn.addEventListener('input', () => { const st = btwAnchor && btwSt(btwAnchor); if (st) st.draft = btwIn.value; });
-  $('#btwClose').onclick = btwHide;
-  $('#btwSize').onclick = btwSizeToggle;
-  $('#btwSendB').onclick = btwSend;
-  btwIn.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); btwSend(); }
-    else if (e.key === 'Escape') { e.preventDefault(); btwHide(); }
+// ---------- /btw 順帶一提：臨時對話視窗（台前調度風格） ----------
+// 一個對話可以開好幾個「順帶一提」視窗；每個都是從對話分叉出來的旁支（見 server.js btwAsk），可以連續追問，
+// 原本的對話不受影響。同一時間最多一個展開在對話區中間；其他的縮小、外緣往後斜（朝向畫面中間），
+// 依開啟順序由上往下停在對話區右側，按住拖曳可以換位置。
+//   💬：沒有展開中的 → 開一個新的（從 💬 長出來）；有展開中的 → 縮回右側（還有沒送出的內容會先警告一次）
+//   點縮圖 → 展開它；點視窗以外的地方／Esc → 縮回右側；✕ → 丟掉（移到垃圾桶）；升格 → 變成左側列表裡的正式對話
+// 輸入區平常只有一行輸入框，按 ⌄ 展開：附件、@ 引用、模型、程度。
+// W: { thread, items: [{ q, state, text, isError }], atts, model, effort, parked, unread, more, forkedAt, saved,
+//      el, cap, ta, attsEl, moreEl, warnAt, closing, drag }
+function btwSt(sid, make) { let st = BTW.get(sid); if (!st && make) { st = { wins: [], loaded: false }; BTW.set(sid, st); } return st || null; }
+const btwFocused = st => st && st.wins.find(w => !w.parked && !w.closing);
+function btwCurSid() { const ps = pst(ACTIVE); return (!ps.draft && !ps.web && ps.cur) ? ps.cur : null; }
+const btwBusy = W => W.items.some(it => it.state === 'run');
+
+// ---- one window ----
+function btwSelect(srcSel, val, onch) {
+  const s = el('select');
+  for (const o of $(srcSel).options) if (o.value !== '__custom') s.append(el('option', { value: o.value }, o.textContent));
+  if (val && ![...s.options].some(o => o.value === val)) s.append(el('option', { value: val }, val));
+  s.value = val || ''; s.onchange = () => onch(s.value);
+  return s;
+}
+function btwBuild(sid, W) {
+  const ta = el('textarea', { class: 'btwin', rows: 1, placeholder: '順帶問一個問題… Enter 送出，Shift+Enter 換行（不會寫進原本的對話）' });
+  const fi = el('input', { type: 'file', multiple: true, hidden: true });
+  fi.onchange = () => { [...fi.files].forEach(f => btwAddFile(W, f)); fi.value = ''; };
+  const attsEl = el('div', { class: 'btwatts', hidden: true });
+  const moreEl = el('div', { class: 'btwmore', hidden: !W.more },
+    el('button', { class: 'btn icon small', title: '附加檔案（圖片、PDF、文字檔；也可以貼上或拖進來）', onclick: () => fi.click() }, ico('clip', 14)),
+    el('button', { class: 'btn icon small', title: '引用其他對話（也可以直接打 @）', onclick: () => btwAtButton(W) }, ico('at', 14)),
+    el('label', { class: 'sel', title: '這個臨時對話用的模型' }, el('span', null, '模型'), btwSelect('#selModel', W.model, v => { W.model = v; })),
+    el('label', { class: 'sel', title: '思考程度 (--effort)' }, el('span', null, '程度'), btwSelect('#selEffort', W.effort, v => { W.effort = v; })));
+  const foldB = el('button', { class: 'btn icon small btwfold' + (W.more ? ' on' : ''), title: '更多：附件、@ 引用、模型、程度' }, ico('chevD', 14));
+  foldB.onclick = () => { W.more = !W.more; moreEl.hidden = !W.more; foldB.classList.toggle('on', W.more); ta.focus(); };
+  const sendB = el('button', { class: 'btn primary small', title: '送出 (Enter)' }, '送出');
+  sendB.onclick = () => btwSend(sid, W);
+  const promoteB = el('button', { class: 'btn small btwpromote', title: '把這個臨時對話變成左側列表裡的正式對話：保留分叉時的完整上下文和這裡的問答，之後可以用工具、繼續聊' }, ico('arrowR', 13), '升格成正式對話');
+  promoteB.onclick = () => btwPromoteW(sid, W);
+  const closeB = el('button', { class: 'btn icon small', title: '丟掉這個臨時對話（問答移到垃圾桶）' }, ico('x', 14));
+  closeB.onclick = () => btwDiscardW(sid, W);
+  W.el = el('div', { class: 'btw btwwin', hidden: true },
+    el('div', { class: 'btwhd' }, el('span', { class: 'btwic' }, ico('msg', 14)), el('span', { class: 'btwtt' }, '順帶一提'), promoteB, closeB),
+    el('div', { class: 'btwthread' }),
+    el('div', { class: 'btwcomp' }, attsEl, el('div', { class: 'btwrow' }, ta, foldB, sendB), moreEl, fi));
+  W.cap = el('div', { class: 'btwcap', hidden: true, title: '點一下展開；按住拖曳可以換位置' }, ico('msg', 12), el('span', { class: 'btwcaptx' }), el('span', { class: 'btwdot' }));
+  // 懸停時縮圖右上角的 ✕：不用展開就能丟掉
+  W.xb = el('button', { class: 'btwx', hidden: true, title: '丟掉這個臨時對話（問答移到垃圾桶）' }, ico('x', 11));
+  W.xb.addEventListener('pointerdown', e => e.stopPropagation());
+  W.xb.onclick = e => { e.stopPropagation(); btwDiscardW(sid, W); };
+  // 懸停：縮圖、✕、名牌算同一塊——滑鼠在任何一個上面，縮圖就轉正、✕ 淡入；全部離開一下下才恢復（從縮圖移到 ✕ 不會閃）
+  let hotT = 0;
+  const hot = on => { clearTimeout(hotT); if (on) btwHot(W, true); else hotT = setTimeout(() => btwHot(W, false), 90); };
+  for (const n of [W.el, W.xb, W.cap]) { n.addEventListener('pointerenter', () => hot(true)); n.addEventListener('pointerleave', () => hot(false)); }
+  Object.assign(W, { ta, attsEl, moreEl, promoteB });
+  const grow = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 160) + 'px'; };
+  W.grow = grow;
+  ta.addEventListener('input', () => {
+    grow();
+    const r = refQueryAtCaret(ta); // @ 引用：和主輸入框同一個選單，選到的放進這個視窗自己的附件
+    if (r) { if (!REF.open || REF.el !== ta || REF.start !== r.start) openRef(r.q, r.start, ta, at => btwAddRef(W, at)); else { REF.q = r.q; REF.idx = 0; renderRef(); } }
+    else if (REF.open && REF.el === ta) closeRef();
   });
-  return btwPop;
+  ta.addEventListener('keydown', e => {
+    if (REF.open && REF.el === ta && refKey(e)) return;
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); btwSend(sid, W); }
+    else if (e.key === 'Escape') { e.preventDefault(); btwPark(W); input.focus(); }
+  });
+  ta.addEventListener('paste', e => {
+    const files = [...(e.clipboardData && e.clipboardData.files || [])];
+    if (files.length) { e.preventDefault(); files.forEach(f => btwAddFile(W, f)); }
+  });
+  W.el.addEventListener('dragover', e => { if (!W.parked && e.dataTransfer && [...e.dataTransfer.types].includes('Files')) { e.preventDefault(); e.stopPropagation(); } });
+  W.el.addEventListener('drop', e => { if (W.parked) return; const fs = [...(e.dataTransfer && e.dataTransfer.files || [])]; if (fs.length) { e.preventDefault(); e.stopPropagation(); fs.forEach(f => btwAddFile(W, f)); } });
+  // 懸停中：按一下 = 展開；按住拖曳 = 換位置（裡面的按鈕都按不到）
+  const press = e => {
+    if (!W.parked || e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const y0 = e.clientY, startY = W.slotY; let moved = false;
+    const tgt = e.currentTarget; try { tgt.setPointerCapture(e.pointerId); } catch {}
+    const mv = ev => {
+      const dy = ev.clientY - y0;
+      if (!moved && Math.abs(dy) < 5) return;
+      if (!moved) { moved = true; W.drag = true; W.el.classList.add('dragging'); }
+      W.dragY = startY + dy; btwDragReorder(sid, W); btwRepos();
+    };
+    const up = () => {
+      tgt.removeEventListener('pointermove', mv); tgt.removeEventListener('pointerup', up); tgt.removeEventListener('pointercancel', up);
+      if (moved) { W.drag = false; W.el.classList.remove('dragging'); btwRepos(); btwSaveOrder(sid); }
+      else btwFocus(W);
+    };
+    tgt.addEventListener('pointermove', mv); tgt.addEventListener('pointerup', up); tgt.addEventListener('pointercancel', up);
+  };
+  W.el.addEventListener('pointerdown', press, true);
+  W.cap.addEventListener('pointerdown', press);
 }
-function btwThread() { return $('#btwThread'); }
-function btwSizeToggle() {
-  btwScale = btwScale === 1 ? 2 : 1; ls('cc_btw', String(btwScale));
-  btwPop.classList.toggle('btw-lg', btwScale === 2);
-  $('#btwSize').textContent = btwScale === 2 ? '½' : '⅔';
-  btwRepos(); btwIn.focus();
+function btwHot(W, on) {
+  W.hot = on && W.parked && !W.drag;
+  W.el.classList.toggle('hot', !!W.hot); W.xb.classList.toggle('show', !!W.hot);
 }
-// 小視窗貼在「目前作用中那一格」的上方：那一格的對話有開著 /btw 才顯示，內容是那個對話自己的；沒開就收起來（內容保留）
-function btwThreadRender() {
-  const th = btwThread(), st = btwSt(btwAnchor); th.innerHTML = '';
-  for (const it of (st ? st.items : [])) {
+function btwRender(W) {
+  if (!W.el) return;
+  const th = W.el.querySelector('.btwthread'); th.innerHTML = '';
+  const busy = btwBusy(W);
+  W.promoteB.disabled = busy || !W.saved;
+  const first = W.items[0];
+  W.el.querySelector('.btwtt').textContent = '順帶一提' + (first ? ' · ' + first.q.replace(/\s+/g, ' ') : '');
+  if (!W.items.length) th.append(el('div', { class: 'btwhint muted small' },
+    '從目前的對話分叉出一個臨時對話：它看得到到目前為止的內容，可以接著追問。原本的對話不受影響；不用時按 ✕ 丟掉，想留著就升格成正式對話。'));
+  else if (W.forkedAt) th.append(el('div', { class: 'btwhint muted small' }, `分叉於 ${new Date(W.forkedAt).toLocaleString()}，之後原本對話的新內容它看不到；要用最新的內容問，按 💬 開一個新的。`));
+  for (const it of W.items) {
     const a = el('div', { class: 'btwa ' + (it.state === 'run' ? 'run' : 'md' + (it.isError ? ' err' : '')) });
     if (it.state === 'run') a.append(el('span', { class: 'spinner' }), ' 思考中…（不影響原本的對話）');
     else { a.innerHTML = window.md(it.text || (it.isError ? '（發生錯誤）' : '（沒有輸出）')); decorateImgLinks(a); }
@@ -3484,62 +3558,213 @@ function btwThreadRender() {
   }
   th.scrollTop = th.scrollHeight;
 }
+function btwRenderAtts(W) {
+  const a = W.attsEl; a.innerHTML = '';
+  W.atts.forEach((at, i) => {
+    const x = el('button', { class: 'x', title: '移除', onclick: () => { W.atts.splice(i, 1); btwRenderAtts(W); } }, ico('x', 11));
+    if (at.kind === 'ref') {
+      const seg = (mode, label, tip) => el('button', { class: at.mode === mode ? 'on' : '', title: tip, onclick: () => { at.mode = mode; btwRenderAtts(W); } }, label);
+      a.append(el('div', { class: 'att file ref' }, refChipView(at),
+        el('div', { class: 'amode' }, seg('auto', '自動', '只附上索引，Claude 需要時自己讀'), seg('full', '全文', '送出時把整理過的整段對話直接附上')), x));
+    } else if (at.url) a.append(el('div', { class: 'att' }, el('img', { src: at.url, onclick: () => openViewer(at.url, at.name) }), x));
+    else a.append(el('div', { class: 'att file' }, fileChip({ kind: at.kind, name: at.name, size: at.size }), x));
+  });
+  a.hidden = !W.atts.length;
+}
+async function btwAddFile(W, file) {
+  let at; try { at = await makeAttachment(file); } catch (e) { toast(e.message, 6000); return; }
+  if (!at.bodyOk) { toast(`「${at.name}」：${at.why}。順帶一提只能附加圖片、PDF、文字檔`, 6000); return; }
+  W.atts.push(at); btwRenderAtts(W);
+}
+function btwAddRef(W, at) {
+  if (W.atts.some(a => a.kind === 'ref' && a.ref.id === at.ref.id)) { toast('已經引用過這個對話'); return null; }
+  W.atts.push(at); btwRenderAtts(W);
+  return () => btwRenderAtts(W);
+}
+function btwAtButton(W) { // 在游標位置插一個 @，跳出同一個引用選單
+  const ta = W.ta, s = ta.selectionStart ?? ta.value.length, pre = ta.value.slice(0, s);
+  const ins = (pre && !/\s$/.test(pre) ? ' ' : '') + '@';
+  ta.value = pre + ins + ta.value.slice(ta.selectionEnd ?? s);
+  ta.selectionStart = ta.selectionEnd = s + ins.length;
+  ta.focus(); ta.dispatchEvent(new Event('input'));
+}
+
+// ---- layout: the expanded one in the middle, the others parked on the right ----
 function btwRepos() {
-  if (!btwPop) return;
-  const pane = ACTIVE, ps = pst(pane), sid = (!ps.draft && !ps.web && ps.cur) ? ps.cur : null, st = sid && btwSt(sid);
-  if (!st || !st.open || pane.el.hidden) { btwPop.hidden = true; btwPane = null; btwAnchor = null; return; } // anchor 清掉：下次顯示時一定重畫內容
-  const T = pane.T, cs = getComputedStyle(T);
-  btwPane = pane;
-  if (btwPop.parentElement !== pane.el) pane.el.append(btwPop);
-  const pl = parseFloat(cs.paddingLeft) || 0, pt = parseFloat(cs.paddingTop) || 0;
-  btwPop.style.left = pl + 'px';
-  btwPop.style.top = Math.round(T.offsetTop + pt + 4) + 'px';
-  btwPop.style.width = Math.round(Math.min(T.clientWidth - pl * 2, 860)) + 'px';
-  btwPop.style.height = Math.round(T.clientHeight * (btwScale === 2 ? 0.66 : 0.5)) + 'px';
-  if (sid !== btwAnchor) { // 換成另一個對話：先把上一個對話打到一半的字存起來，再換成這個對話自己的內容
-    const prev = btwAnchor && btwSt(btwAnchor); if (prev) prev.draft = btwIn.value;
-    btwAnchor = sid; btwThreadRender(); btwIn.value = st.draft || '';
+  const sid = btwCurSid(), pane = ACTIVE;
+  for (const [k, st] of BTW) if (k !== sid || pane.el.hidden) for (const W of st.wins) { if (W.el) W.el.hidden = true; if (W.cap) W.cap.hidden = true; if (W.xb) W.xb.hidden = true; }
+  btwSid = sid; btwPane = pane;
+  if (!sid || pane.el.hidden) return;
+  const st = btwSt(sid, true);
+  if (!st.loaded) btwLoad(sid);
+  if (!st.wins.length) return;
+  const T = pane.T, cs = getComputedStyle(T), pl = parseFloat(cs.paddingLeft) || 0, pt = parseFloat(cs.paddingTop) || 0;
+  const w = Math.round(Math.min(T.clientWidth - pl * 2, 860)), h = Math.round(T.clientHeight * 0.62);
+  const left = Math.round(T.offsetLeft + (T.clientWidth - w) / 2), top = Math.round(T.offsetTop + pt + 4);
+  // parked: a narrower box (looks like a small upright window), scaled down to fit the space right of the text column
+  const pw = pane.el.clientWidth, gutter = pw - (left + w), bw = Math.min(w, 560);
+  const parked = st.wins.filter(W => W.parked && !W.closing);
+  const capH = 20, gap = 14, avail = T.clientHeight - 24;
+  let tw = Math.max(170, Math.min(250, gutter - 24));
+  while (parked.length && tw > 110 && parked.length * (h * tw / bw + capH + gap) > avail) tw -= 10; // 太多個時縮小，全部都放得下
+  const SC = tw / bw, th = h * SC;
+  BTW_GEO.firstY = T.offsetTop + 14; BTW_GEO.slotPitch = th + capH + gap;
+  parked.forEach((W, i) => { W.slotY = BTW_GEO.firstY + i * BTW_GEO.slotPitch; });
+  for (const W of st.wins) {
+    if (!W.el) continue;
+    if (W.el.parentElement !== pane.el) pane.el.append(W.el);
+    if (W.cap.parentElement !== pane.el) pane.el.append(W.cap);
+    if (W.xb.parentElement !== pane.el) pane.el.append(W.xb);
+    W.el.hidden = false;
+    W.el.style.left = left + 'px'; W.el.style.top = top + 'px'; W.el.style.height = h + 'px';
+    W.el.classList.toggle('btw-parked', !!W.parked);
+    if (!W.parked) { W.el.style.width = w + 'px'; W.cap.hidden = true; W.xb.hidden = true; btwHot(W, false); continue; }
+    W.el.style.width = bw + 'px';
+    const y = W.drag ? W.dragY : W.slotY;
+    const tx = Math.round(pw - 16 - tw - left), ty = Math.round(y - top);
+    // rotate around the right edge: the inner (left) edge goes back, so the thumbnail faces the middle of the screen
+    const tf = (deg, dx, s) => `translate(${tx + dx}px, ${ty}px) scale(${s}) translateX(${bw}px) perspective(1600px) rotateY(${deg}deg) translateX(${-bw}px)`;
+    W.el.style.setProperty('--park', tf(-16, 0, SC));
+    W.el.style.setProperty('--park-hover', tf(-7, -Math.round(tw * 0.05) - 6, SC * 1.05));
+    const first = W.items[0], run = btwBusy(W);
+    W.cap.querySelector('.btwcaptx').textContent = (run ? '回答中… · ' : '') + (first ? first.q.replace(/\s+/g, ' ') : '新的順帶一提');
+    W.cap.classList.toggle('new', !!W.unread);
+    Object.assign(W.cap.style, { left: (left + tx) + 'px', top: Math.round(y + th + 4) + 'px', width: tw + 'px' });
+    W.cap.hidden = false;
+    // the thumbnail turns around its right edge, so its top-right corner stays at (left + tx + tw, y)
+    Object.assign(W.xb.style, { left: (left + tx + tw - 6 - 11) + 'px', top: Math.round(y - 9) + 'px' });
+    W.xb.hidden = !!W.drag;
+    if (!W.parked || W.drag) btwHot(W, false);
   }
-  const s = S.sessions.find(x => x.id === sid);
-  $('#btwTitle').textContent = '順帶一提' + (s ? ' · ' + (s.title || '') : '');
-  btwPop.hidden = false;
 }
-function btwShow() {
-  btwEnsure();
+// dragging a parked one: it moves to the slot under the pointer (the others shift)
+function btwDragReorder(sid, W) {
+  const st = btwSt(sid), parked = st.wins.filter(x => x.parked && !x.closing);
+  if (!BTW_GEO.slotPitch) return;
+  const want = Math.max(0, Math.min(parked.length - 1, Math.round((W.dragY - BTW_GEO.firstY) / BTW_GEO.slotPitch)));
+  if (parked.indexOf(W) === want) return;
+  const others = parked.filter(x => x !== W);
+  st.wins = st.wins.filter(x => x !== W);
+  const anchor = others[want];
+  if (anchor) st.wins.splice(st.wins.indexOf(anchor), 0, W); else st.wins.push(W);
+}
+function btwSaveOrder(sid) {
+  const st = btwSt(sid); if (!st) return;
+  api('POST', `/api/sessions/${sid}/btworder`, { order: st.wins.filter(w => w.saved).map(w => w.thread) }).catch(() => {});
+}
+function btwPark(W) { if (!W || W.parked) return; W.parked = true; if (REF.open && REF.el === W.ta) closeRef(); btwRepos(); }
+function btwFocus(W) {
+  const st = btwSt(btwSid); if (!st) return;
+  for (const o of st.wins) if (o !== W && !o.parked) o.parked = true;
+  W.parked = false; W.unread = false;
+  btwRepos(); W.ta.focus();
+}
+function btwParkAll() { const F = btwFocused(btwSt(btwSid)); if (F) btwPark(F); }
+// a new window grows out of the 💬 button
+function btwGrowFrom(W) {
+  const b = $('#btwBtn').getBoundingClientRect(), p = btwPane.el.getBoundingClientRect();
+  const dx = b.left + b.width / 2 - p.left - parseFloat(W.el.style.left), dy = b.top + b.height / 2 - p.top - parseFloat(W.el.style.top);
+  W.el.style.transition = 'none';
+  W.el.style.transform = `translate(${dx}px, ${dy}px) scale(.03)`; W.el.style.opacity = '0';
+  W.el.getBoundingClientRect(); // apply the start state before animating
+  W.el.style.transition = ''; W.el.style.transform = ''; W.el.style.opacity = '';
+}
+function btwOpenNew(sid, text) {
+  const st = btwSt(sid, true), s = S.sessions.find(x => x.id === sid) || {};
+  const W = { thread: crypto.randomUUID(), items: [], atts: [], model: s.model ?? S.prefs.model ?? '', effort: s.effort ?? S.prefs.effort ?? '',
+    parked: false, unread: false, more: false, saved: false };
+  for (const o of st.wins) o.parked = true;
+  st.wins.push(W); // 新的排在最後：縮回去時停在最下面
+  btwBuild(sid, W); btwRender(W); btwRenderAtts(W);
+  btwRepos(); btwGrowFrom(W); W.ta.focus();
+  if (text) btwAsk(sid, W, text, [], []);
+  return W;
+}
+// 💬
+function btwButton() {
+  const sid = btwCurSid();
+  if (!sid) { toast('先在對話裡才能用「順帶一提」'); return; }
   closeImgPop(); if (!$('#viewer').hidden) closeViewer(); // 看圖 UI 和 /btw 互斥
-  const ps = pst(ACTIVE);
-  if (ps.draft || ps.web || !ps.cur) { toast('先在對話裡才能用「順帶一提」'); return; }
-  btwSt(ps.cur, true).open = true;
-  btwPop.classList.toggle('btw-lg', btwScale === 2);
-  $('#btwSize').textContent = btwScale === 2 ? '½' : '⅔';
-  btwRepos(); btwIn.focus();
+  const st = btwSt(sid, true), F = btwFocused(st);
+  if (F) {
+    if ((F.ta.value.trim() || F.atts.length) && !(F.warnAt && Date.now() - F.warnAt < 4000)) {
+      F.warnAt = Date.now();
+      F.el.classList.remove('shake'); void F.el.offsetWidth; F.el.classList.add('shake');
+      toast('這個視窗還有沒送出的內容。4 秒內再按一次 💬 會縮到旁邊（內容會保留）', 4000);
+      return;
+    }
+    btwPark(F); input.focus(); return;
+  }
+  btwOpenNew(sid);
 }
-// 手動關閉（✕／Esc／再按 💬）：只關這個對話的小視窗，內容保留，之後再開還在
-function btwHide() { const st = btwAnchor && btwSt(btwAnchor); if (st) { st.open = false; st.draft = btwIn.value; } if (btwPop) btwPop.hidden = true; btwPane = null; btwAnchor = null; input.focus(); }
-// 小視窗開著就關閉（不能看焦點：按下 💬 的瞬間焦點已經移到按鈕上，小視窗輸入欄永遠不會是焦點）
-function btwToggle() { if (btwPop && !btwPop.hidden) btwHide(); else btwShow(); }
-function runBtw(text) {
-  text = String(text || '').trim(); if (!text) return;
-  const sid = btwAnchor;
-  if (!sid) { toast('/btw 要在已經開始的對話裡使用'); return; }
-  const st = btwSt(sid, true), it = { q: text, state: 'run', text: '', isError: false };
-  st.items.push(it); st.open = true; btwThreadRender();
-  btwBusy++;
-  api('POST', '/api/side', { sid, kind: 'btw', text })
-    .then(r => { it.text = r.text; it.isError = !!r.isError; })
+// a click anywhere outside the expanded window parks it
+document.addEventListener('mousedown', e => {
+  const st = btwSid && btwSt(btwSid), F = btwFocused(st); if (!F || F.el.hidden) return;
+  const t = e.target;
+  if (F.el.contains(t) || t.closest('.btwwin') || t.closest('.btwcap') || t.closest('.btwx') || t.closest('#btwBtn') || t.closest('#refPop') || t.closest('.ctxmenu') || t.closest('#toast') || t.closest('#viewer')) return;
+  btwPark(F);
+});
+
+// ---- asking ----
+async function btwSend(sid, W) {
+  const text = W.ta.value.trim();
+  if (!text && !W.atts.length) return;
+  const atts = W.atts.slice();
+  let payload; try { payload = await sendPayload(text, atts); } catch (e) { toast(e.message, 6000); return; }
+  W.ta.value = ''; W.atts = []; btwRenderAtts(W); W.grow();
+  btwAsk(sid, W, payload.text, payload.images, atts);
+}
+function btwAsk(sid, W, text, images, atts) {
+  const label = [...atts.map(a => a.kind === 'ref' ? '@' + a.ref.title : `[附件：${a.name}]`), text].filter(Boolean).join('\n');
+  const it = { q: label, state: 'run', text: '', isError: false };
+  W.items.push(it); btwRender(W); btwRepos();
+  api('POST', '/api/side', { sid, kind: 'btw', thread: W.thread, text, images, model: W.model, effort: W.effort })
+    .then(r => { it.text = r.text; it.isError = !!r.isError; if (r.forkedAt) { W.forkedAt = r.forkedAt; W.saved = true; } })
     .catch(e => { it.text = e.message; it.isError = true; })
     .finally(() => {
-      btwBusy = Math.max(0, btwBusy - 1); it.state = 'done';
-      // 答案存回「那個對話」自己的紀錄；現在剛好顯示的就是它才重畫，不然切回去時就看得到
-      if (btwAnchor === sid && btwPop && !btwPop.hidden) btwThreadRender();
-      else { const s = S.sessions.find(x => x.id === sid); toast(`btw 的回答好了，切回「${s ? (s.title || '').slice(0, 20) : '那個對話'}」就看得到`); }
+      it.state = 'done';
+      if (W.parked || btwSid !== sid) W.unread = true; // 懸停中／不在畫面上：名牌亮一個點，展開才算看過
+      btwRender(W); btwRepos();
+      if (btwSid !== sid) { const s = S.sessions.find(x => x.id === sid); toast(`順帶一提的回答好了，切回「${s ? (s.title || '').slice(0, 20) : '那個對話'}」就看得到`); }
     });
 }
-function btwSend() {
-  const v = btwIn.value.trim(); if (!v) return;
-  btwIn.value = ''; const st = btwSt(btwAnchor); if (st) st.draft = ''; runBtw(v); btwIn.focus();
+// the threads saved on the server (after a reload / reopening the app) come back parked, in their order
+function btwLoad(sid) {
+  const st = btwSt(sid, true);
+  if (st.loaded || st.loading) return;
+  st.loading = true;
+  api('GET', `/api/sessions/${sid}/btw`).then(r => {
+    const back = [];
+    for (const t of r.threads || []) {
+      if (st.wins.some(w => w.thread === t.thread)) continue;
+      const W = { thread: t.thread, items: t.items || [], atts: [], model: t.model ?? '', effort: t.effort ?? '', parked: true, unread: false, more: false, forkedAt: t.forkedAt, saved: true };
+      btwBuild(sid, W); btwRender(W); btwRenderAtts(W); back.push(W);
+    }
+    st.wins = back.concat(st.wins);
+    st.loaded = true;
+  }).catch(() => {}).finally(() => { st.loading = false; if (btwSid === sid) btwRepos(); });
 }
-$('#btwBtn').onclick = btwToggle;
-addEventListener('resize', () => { if (btwPop && !btwPop.hidden) btwRepos(); });
-btwScale = (ls('cc_btw') === '2' ? 2 : 1);
-btwEnsure();
+function btwRemove(sid, W) {
+  W.closing = true; W.cap.hidden = true; W.xb.hidden = true;
+  if (REF.open && REF.el === W.ta) closeRef();
+  W.el.classList.add('closing');
+  setTimeout(() => { W.el.remove(); W.cap.remove(); W.xb.remove(); const st = btwSt(sid); if (st) st.wins = st.wins.filter(x => x !== W); btwRepos(); }, 230);
+}
+async function btwDiscardW(sid, W) {
+  if (btwBusy(W)) { toast('還在回答中，等它好了再丟掉'); return; }
+  const has = W.items.length || W.ta.value.trim() || W.atts.length;
+  if (has && !confirm('丟掉這個臨時對話？\n\n它的問答會移到垃圾桶。想留著的話，改按「升格成正式對話」。')) return;
+  if (W.saved) { try { await api('POST', `/api/sessions/${sid}/btwdiscard`, { thread: W.thread }); } catch (e) { toast(e.message, 6000); return; } }
+  btwRemove(sid, W);
+}
+async function btwPromoteW(sid, W) {
+  if (!W.saved || btwBusy(W)) return;
+  let r; try { r = await api('POST', `/api/sessions/${sid}/btwpromote`, { thread: W.thread }); } catch (e) { toast(e.message, 6000); return; }
+  btwRemove(sid, W);
+  await loadSessions();
+  openSession(r.id);
+  toast('已升格成正式對話：保留了分叉時的上下文和順帶一提的問答，現在可以用工具、繼續聊');
+}
+$('#btwBtn').onclick = btwButton;
+$('#btwBtn').title = '順帶一提：開一個臨時對話（再按一次縮到右側；或打 /btw 問題）';
+addEventListener('resize', () => btwRepos());

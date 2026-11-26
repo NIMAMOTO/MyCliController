@@ -132,6 +132,7 @@ function parseLines(text, dropFirst, dropLast) {
 }
 function cleanUserText(t) {
   t = String(t || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '');
+  t = t.replace(/^\s*\[旁支提問 \/btw：[^\]]*\]\s*/, '〔btw〕'); // a /btw question (see btwAsk): keep only a short mark
   const cn = t.match(/<command-name>([^<]*)<\/command-name>/);
   if (cn) { const a = t.match(/<command-args>([\s\S]*?)<\/command-args>/); return (cn[1] + ' ' + (a ? a[1] : '')).trim(); }
   const so = t.match(/<local-command-std(?:out|err)>([\s\S]*?)<\/local-command-std(?:out|err)>/);
@@ -245,6 +246,7 @@ async function listSessions() {
   for (const r of Object.values(store.sessions)) if (r.createdAt) ids.add(r.id);
   const out = [];
   for (const id of ids) {
+    if (isBtwThread(id)) continue; // a /btw side thread: not a conversation of its own until it is promoted
     const s = scanIndex.get(id), r = store.sessions[id] || {}, info = (s && s.info) || {};
     const cwd = info.cwd || r.cwd || '';
     const dm = desk.meta.get(id);
@@ -429,14 +431,7 @@ async function sendMessage(id, text, images, opts = {}) {
   const r = rec(id);
   if (!r.cwd) r.cwd = sessionCwd(id);
   if (!r.cwd || !fs.existsSync(r.cwd)) throw new Error('工作資料夾不存在: ' + (r.cwd || '(未設定)'));
-  const content = [];
-  for (const im of images || []) {
-    if (!im) continue;
-    const title = String(im.name || '').slice(0, 200) || undefined;
-    if (im.kind === 'pdf' && im.data) content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: im.data }, title });
-    else if (im.kind === 'text' && typeof im.text === 'string') content.push({ type: 'document', source: { type: 'text', media_type: 'text/plain', data: im.text }, title });
-    else if (!im.kind && im.data) content.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } });
-  }
+  const content = contentBlocks(images);
   if (text) content.push({ type: 'text', text });
   if (!content.length) throw new Error('空白訊息');
   const userLine = JSON.stringify({ type: 'user', message: { role: 'user', content }, parent_tool_use_id: null, session_id: id }) + '\n';
@@ -571,24 +566,21 @@ async function runSide(b) {
   let cwd = (sid && (r.cwd || sessionCwd(sid))) || (b.cwd ? path.resolve(normPath(b.cwd)) : null);
   if (!cwd || !fs.existsSync(cwd)) throw new Error('工作資料夾不存在: ' + (cwd || '(未設定)'));
   const fp = sid ? await findFile(sid) : null;
+  if (b.kind === 'btw') return btwAsk(sid, r, cwd, fp, b);
   const args = ['-p', '--output-format', 'json', '--no-session-persistence'];
   if (fp) args.push('--resume', sid, '--fork-session');
   let prompt, timeoutMs;
-  if (b.kind === 'btw') {
-    if (!fp) throw new Error('這個對話還沒有內容，/btw 要在已經開始的對話裡使用');
-    if (!String(b.text || '').trim()) throw new Error('用法：/btw 你的問題');
-    if (r.model) args.push('--model', r.model);
-    if (r.effort) args.push('--effort', r.effort);
-    args.push('--tools', '');
-    prompt = '[旁支提問 /btw：這是我在對話進行中順便問的問題。請根據目前為止的對話內容簡短回答；不要使用工具，也不要繼續或改變原本進行中的工作。]\n\n' + b.text;
-    timeoutMs = 5 * 60000;
-  } else {
+  {
     prompt = String(b.text || '').trim();
     if (!LOCAL_CMDS.test(prompt)) throw new Error('不支援的指令: ' + prompt);
     timeoutMs = 90000;
   }
   log('side', b.kind, cwd, args.join(' '));
   const acct = sid ? sessAcct(sid) : ACC.active(), env = await ACC.env(acct);
+  return runPrint(args, prompt, cwd, env, timeoutMs);
+}
+// one `claude -p --output-format json` run → { text, isError, durationMs, usage }
+function runPrint(args, prompt, cwd, env, timeoutMs) {
   return new Promise(resolve => {
     const p = spawn(CLAUDE_BIN, CLAUDE.pre.concat(args), { cwd, env, windowsHide: true });
     let out = '', err = '';
@@ -600,14 +592,189 @@ async function runSide(b) {
     p.on('close', code => {
       clearTimeout(timer);
       let o = null; try { o = JSON.parse(out.trim().split('\n').pop()); } catch {}
-      const r = o ? { text: String(o.result || (o.errors || []).join('\n') || ''), isError: !!o.is_error, durationMs: o.duration_ms, usage: o.usage }
-        : { isError: true, text: (err.trim() || out.trim() || `claude 結束 (code ${code})`).slice(-3000) };
-      if (r.isError && b.kind === 'btw') ACC.onError(acct, r.text, sid); else if (!r.isError && b.kind === 'btw') ACC.onSuccess(acct);
-      resolve(r);
+      resolve(o ? { text: String(o.result || (o.errors || []).join('\n') || ''), isError: !!o.is_error, durationMs: o.duration_ms, usage: o.usage }
+        : { isError: true, text: (err.trim() || out.trim() || `claude 結束 (code ${code})`).slice(-3000) });
     });
     p.stdin.on('error', () => {});
     p.stdin.end(prompt);
   });
+}
+
+// ---------- /btw 順帶一提：臨時對話（旁支），一個對話可以有好幾個 ----------
+// Each btw window is a side thread forked from the conversation (its own session id, chosen by the page), kept in
+// order in store.sessions[parent].btws. Follow-ups resume the same thread, so it remembers the earlier btw Q&A.
+// The original conversation is never touched. A thread has no built-in tools (only the read-only session tools, for
+// @ references) and stays out of the session list until it is promoted (升格): then it becomes an ordinary
+// conversation of the same folder, tools and all. ✕ discards a thread: its transcript goes to the trash.
+// While it is not promoted, the thread's transcript lives in data/btw-threads/ and is put back into
+// ~/.claude/projects only for the seconds claude is answering — so it never shows up in `claude --resume`.
+const BTW_MARK = '[旁支提問 /btw：';
+const BTW_PREFIX = BTW_MARK + '這是我在對話進行中順便問的問題。請根據目前為止的對話內容回答；不要繼續或改變原本進行中的工作。]\n\n';
+const BTW_STASH = path.join(DATA_DIR, 'btw-threads');
+const btwChain = new Map(); // thread id -> promise: questions of one thread run one at a time
+const isBtwThread = id => { const r = store.sessions[id]; return !!(r && r.btwOf); };
+function btwList(pr) { // the parent's threads, in display order (v1.9.71 kept a single one in pr.btw)
+  if (pr.btw && pr.btw.thread) { pr.btws = [pr.btw].concat(pr.btws || []); delete pr.btw; }
+  return pr.btws || (pr.btws = []);
+}
+function btwLive(thread, cwd) { return path.join(PROJECTS_DIR, encodeCwd(cwd), thread + '.jsonl'); }
+function btwStashed(thread) { return path.join(BTW_STASH, thread + '.jsonl'); }
+function btwWhere(thread, cwd) { // the transcript, wherever it is now
+  const s = btwStashed(thread); if (fs.existsSync(s)) return s;
+  const l = cwd && btwLive(thread, cwd); return l && fs.existsSync(l) ? l : null;
+}
+function moveSync(from, to) {
+  try { fs.renameSync(from, to); }
+  catch (e) { if (e.code !== 'EXDEV') throw e; fs.cpSync(from, to, { recursive: true }); fs.rmSync(from, { recursive: true, force: true }); }
+}
+// transcript (+ its <id>/ folder) between the stash and claude's projects folder
+function btwPut(thread, cwd, live) {
+  const a = btwStashed(thread), b = btwLive(thread, cwd), [from, to] = live ? [a, b] : [b, a];
+  if (!fs.existsSync(from)) return;
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  moveSync(from, to);
+  const fd = from.slice(0, -6), td = to.slice(0, -6);
+  if (fs.existsSync(fd)) { try { moveSync(fd, td); } catch {} }
+  scanCache.delete(from); scanIndex.delete(thread);
+}
+// a crash mid-answer can leave a thread in the projects folder: put every unpromoted thread back in the stash
+function btwStashAll() {
+  for (const r of Object.values(store.sessions)) if (r && r.btwOf && r.cwd) { try { btwPut(r.id, r.cwd, false); } catch (e) { log('btw stash', r.id, e.message); } }
+}
+// what /send and /btw take as attachments → API content blocks
+function contentBlocks(images) {
+  const content = [];
+  for (const im of images || []) {
+    if (!im) continue;
+    const title = String(im.name || '').slice(0, 200) || undefined;
+    if (im.kind === 'pdf' && im.data) content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: im.data }, title });
+    else if (im.kind === 'text' && typeof im.text === 'string') content.push({ type: 'document', source: { type: 'text', media_type: 'text/plain', data: im.text }, title });
+    else if (!im.kind && im.data) content.push({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } });
+  }
+  return content;
+}
+// one claude -p run with stream-json input (so attachments can go along) → { text, isError, usage }
+function runPrintStream(args, content, cwd, env, timeoutMs) {
+  return new Promise(resolve => {
+    const p = spawn(CLAUDE_BIN, CLAUDE.pre.concat(['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', ...args]), { cwd, env, windowsHide: true });
+    let buf = '', err = '', result = null;
+    const timer = setTimeout(() => { err += '\n逾時，已中止'; killTree(p.pid); }, timeoutMs);
+    p.stdout.setEncoding('utf8'); p.stderr.setEncoding('utf8');
+    p.stdout.on('data', d => {
+      buf += d; let i;
+      while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i); buf = buf.slice(i + 1); try { const o = JSON.parse(l); if (o.type === 'result') result = o; } catch {} }
+    });
+    p.stderr.on('data', d => { err = (err + d).slice(-4000); });
+    p.on('error', e => { err += '\n' + e.message; });
+    p.on('close', code => {
+      clearTimeout(timer);
+      resolve(result ? { text: String(result.result || (result.errors || []).join('\n') || ''), isError: !!result.is_error, usage: result.usage }
+        : { isError: true, text: (err.trim() || `claude 結束 (code ${code})`).slice(-3000) });
+    });
+    p.stdin.on('error', () => {});
+    p.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content } }) + '\n');
+  });
+}
+// b: { thread (uuid chosen by the page; new → fork), text, images, model, effort }
+async function btwAsk(sid, r, cwd, fp, b) {
+  if (!sid || !fp) throw new Error('這個對話還沒有內容，/btw 要在已經開始的對話裡使用');
+  const thread = String(b.thread || '').toLowerCase();
+  if (!UUID_RE.test(thread)) throw new Error('btw 視窗的 id 不對');
+  const text = String(b.text || '').trim();
+  const att = contentBlocks(b.images);
+  if (!text && !att.length) throw new Error('請輸入問題');
+  const prev = btwChain.get(thread) || Promise.resolve();
+  const job = prev.catch(() => {}).then(async () => {
+    const pr = rec(sid), list = btwList(pr);
+    let bt = list.find(x => x.thread === thread);
+    const tr = store.sessions[thread];
+    if (!bt && tr && !tr.btwOf) throw new Error('這個 id 已經是別的對話');
+    const known = bt && btwWhere(thread, cwd);
+    const model = b.model !== undefined ? b.model : (tr && tr.model != null ? tr.model : r.model);
+    const effort = b.effort !== undefined ? b.effort : (tr && tr.effort != null ? tr.effort : r.effort);
+    const args = ['--tools', '', ...refMcpArgs(thread, cwd)];
+    let base = bt ? bt.base : 0;
+    if (known) { btwPut(thread, cwd, true); args.push('--resume', thread); }
+    else {
+      try { base = (await refRounds(fp)).length; } catch {} // the thread starts with a copy of these rounds
+      args.push('--resume', sid, '--fork-session', '--session-id', thread);
+    }
+    if (model) args.push('--model', model);
+    if (effort) args.push('--effort', effort);
+    const acct = sessAcct(sid), env = await ACC.env(acct);
+    log('btw', sid, args.filter(a => !a.startsWith('{')).join(' '));
+    let res;
+    try { res = await runPrintStream(args, att.concat({ type: 'text', text: BTW_PREFIX + (text || '（請看附件）') }), cwd, env, 5 * 60000); }
+    finally { try { btwPut(thread, cwd, false); } catch (e) { log('btw stash', thread, e.message); } }
+    if (res.isError) ACC.onError(acct, res.text, sid); else ACC.onSuccess(acct);
+    if (btwWhere(thread, cwd)) { // the thread exists now: remember it (hidden from the list)
+      if (!bt) { bt = { thread, forkedAt: Date.now(), base }; list.push(bt); }
+      Object.assign(rec(thread), { btwOf: sid, cwd, acct, model: model ?? null, effort: effort ?? null });
+      saveStore();
+      broadcast({ type: 'btw', sid });
+    }
+    return { ...res, thread, forkedAt: bt ? bt.forkedAt : null };
+  });
+  btwChain.set(thread, job);
+  try { return await job; } finally { if (btwChain.get(thread) === job) btwChain.delete(thread); }
+}
+async function btwItems(thread, cwd, base) {
+  const f = btwWhere(thread, cwd); if (!f) return [];
+  const items = [];
+  for (const rd of (await refRounds(f)).slice(base || 0)) {
+    if (!rd.btw) continue;
+    items.push({ q: rd.user.replace(/(^|\n)〔btw〕/, '$1'), text: rd.parts.filter(p => p.who === 'Claude').map(p => p.text).join('\n\n'), state: 'done' });
+  }
+  return items;
+}
+// every btw thread of a conversation, in order (for reopening after a reload)
+async function btwGet(sid) {
+  const pr = store.sessions[sid]; if (!pr) return { threads: [] };
+  const cwd = pr.cwd || sessionCwd(sid), out = [];
+  for (const bt of btwList(pr)) {
+    if (!btwWhere(bt.thread, cwd) && !btwChain.has(bt.thread)) continue;
+    const tr = store.sessions[bt.thread] || {};
+    out.push({ thread: bt.thread, forkedAt: bt.forkedAt, model: tr.model ?? null, effort: tr.effort ?? null, busy: btwChain.has(bt.thread), items: await btwItems(bt.thread, cwd, bt.base) });
+  }
+  return { threads: out };
+}
+async function btwOrder(sid, order) {
+  const pr = store.sessions[sid]; if (!pr || !Array.isArray(order)) return { ok: true };
+  const list = btwList(pr), rank = new Map(order.map((t, i) => [String(t), i]));
+  list.sort((a, b) => (rank.has(a.thread) ? rank.get(a.thread) : 1e6) - (rank.has(b.thread) ? rank.get(b.thread) : 1e6));
+  saveStore();
+  return { ok: true };
+}
+// ✕: the thread's transcript goes to the trash (from the stash), and it is forgotten
+async function btwDiscard(sid, thread) {
+  if (btwChain.has(thread)) throw new Error('這個臨時對話還在回答中，等它好了再丟掉');
+  const pr = store.sessions[sid]; if (!pr) return { ok: true };
+  const list = btwList(pr), i = list.findIndex(x => x.thread === thread);
+  if (i < 0) return { ok: true };
+  const cwd = pr.cwd || sessionCwd(sid);
+  try { if (cwd) btwPut(thread, cwd, false); } catch {}
+  const f = btwStashed(thread), targets = [f, f.slice(0, -6)].filter(p => fs.existsSync(p));
+  if (targets.length) await toRecycleBin(targets);
+  list.splice(i, 1); delete store.sessions[thread]; saveStore();
+  return { ok: true };
+}
+// 升格: the thread becomes an ordinary conversation (back in claude's folder, shown in the list, tools on)
+async function btwPromote(sid, thread) {
+  if (btwChain.has(thread)) throw new Error('還有問題在回答中，等它好了再升格');
+  const pr = store.sessions[sid], list = pr ? btwList(pr) : [], bt = list.find(x => x.thread === thread);
+  const cwd = pr && (pr.cwd || sessionCwd(sid));
+  if (!bt || !cwd || !btwWhere(thread, cwd)) throw new Error('這個臨時對話還沒有內容可以升格');
+  const items = await btwItems(thread, cwd, bt.base);
+  btwPut(thread, cwd, true);
+  const t = rec(thread);
+  Object.assign(t, { btwFrom: sid, cwd, createdAt: Date.now(), updatedAt: Date.now(),
+    model: t.model ?? pr.model ?? null, effort: t.effort ?? pr.effort ?? null, permissionMode: pr.permissionMode ?? null, acct: sessAcct(sid),
+    title: ('btw：' + (items[0] ? items[0].q : '')).replace(/\s+/g, ' ').slice(0, 80) }); // 標題用第一個問題（右鍵可以改名）
+  delete t.btwOf;
+  list.splice(list.indexOf(bt), 1); saveStore();
+  log('btw promoted', sid, '->', thread);
+  broadcast({ type: 'sessions' });
+  return { id: thread };
 }
 
 // ---------- 引用其他對話 (@) ----------
@@ -648,6 +815,7 @@ async function refRounds(fp) {
     if (!texts.length) continue; // tool results / thinking only
     if (m.role === 'user') {
       cur = { user: texts.join('\n'), parts: [] }; rounds.push(cur);
+      if (/(^|\n)〔btw〕/.test(cur.user)) cur.btw = true; // a /btw question (see cleanUserText)
       cur.parts.push({ who: '使用者', text: cur.user });
     } else {
       const last = cur && cur.parts[cur.parts.length - 1];
@@ -1388,6 +1556,7 @@ foreach ($p in $paths) {
 }
 async function deleteSession(id) {
   if (runs.has(id)) throw new Error('這個對話正在執行，請先按停止再刪除');
+  for (const bt of btwList(rec(id)).slice()) await btwDiscard(id, bt.thread).catch(() => {}); // its /btw side threads go too
   const fp = await findFile(id);
   const targets = [];
   if (fp && fp.startsWith(PROJECTS_DIR + path.sep) && path.basename(fp) === id + '.jsonl') {
@@ -1740,6 +1909,10 @@ const server = http.createServer(async (req, res) => {
       if (act === 'poke' && M === 'DELETE') return json(res, 200, { ok: cancelPoke(id) });
       if (act === 'compactcheck' && M === 'GET') return json(res, 200, await compactCheck(id));
       if (act === 'stop' && M === 'POST') return json(res, 200, { ok: stopRun(id) });
+      if (act === 'btw' && M === 'GET') return json(res, 200, await btwGet(id));
+      if (act === 'btwdiscard' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwDiscard(id, String(b.thread || '').toLowerCase())); }
+      if (act === 'btwpromote' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwPromote(id, String(b.thread || '').toLowerCase())); }
+      if (act === 'btworder' && M === 'POST') { const b = await readBody(req); return json(res, 200, await btwOrder(id, b.order)); }
       if (act === 'perm' && M === 'POST') { const b = await readBody(req); return json(res, 200, { ok: answerPerm(id, b.requestId, b) }); }
       if (act === 'terminal' && M === 'POST') {
         const cwd = sessionCwd(id); if (!cwd || !fs.existsSync(cwd)) return json(res, 400, { error: '資料夾不存在' });
@@ -1856,6 +2029,7 @@ server.listen(PORT, '127.0.0.1', () => {
   try { fs.writeFileSync(LOG_FILE, ''); } catch {}
   log(`CLI Controller v${APP_VERSION} listening on http://127.0.0.1:${PORT}/?t=${TOKEN}`);
   log('claude:', [CLAUDE_BIN, ...CLAUDE.pre].join(' '));
+  btwStashAll(); // btw threads left in claude's folder by a crash go back to the stash
   lastClientSeen = Date.now();
   if (!NO_OPEN) openWindow();
   refreshAuth();
