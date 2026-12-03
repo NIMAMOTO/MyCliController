@@ -3445,7 +3445,8 @@ updateFocusMarks();
 // 一個對話可以開好幾個「順帶一提」視窗；每個都是從對話分叉出來的旁支（見 server.js btwAsk），可以連續追問，
 // 原本的對話不受影響。同一時間最多一個展開在對話區中間；其他的縮小、外緣往後斜（朝向畫面中間），
 // 依開啟順序由上往下停在對話區右側，按住拖曳可以換位置。
-//   💬：沒有展開中的 → 開一個新的（從 💬 長出來）；有展開中的 → 縮回右側（還有沒送出的內容會先警告一次）
+//   💬：開／收同一個視窗——有展開中的 → 縮回右側（還有沒送出的內容會先警告一次）；沒有 → 把上次用的展開回來，一個都沒有才開新的
+//   視窗標題列的 ＋：再開一個新的（從 ＋ 長出來）
 //   點縮圖 → 展開它；點視窗以外的地方／Esc → 縮回右側；✕ → 丟掉（移到垃圾桶）；升格 → 變成左側列表裡的正式對話
 // 輸入區平常只有一行輸入框，按 ⌄ 展開：附件、@ 引用、模型、程度。
 // W: { thread, items: [{ q, state, text, isError }], atts, model, effort, parked, unread, more, forkedAt, saved,
@@ -3479,10 +3480,12 @@ function btwBuild(sid, W) {
   sendB.onclick = () => btwSend(sid, W);
   const promoteB = el('button', { class: 'btn small btwpromote', title: '把這個臨時對話變成左側列表裡的正式對話：保留分叉時的完整上下文和這裡的問答，之後可以用工具、繼續聊' }, ico('arrowR', 13), '升格成正式對話');
   promoteB.onclick = () => btwPromoteW(sid, W);
+  const newB = el('button', { class: 'btn icon small', title: '再開一個新的臨時對話（從原本對話現在的內容分叉）' }, ico('plus', 14));
+  newB.onclick = () => btwOpenNew(sid, null, newB);
   const closeB = el('button', { class: 'btn icon small', title: '丟掉這個臨時對話（問答移到垃圾桶）' }, ico('x', 14));
   closeB.onclick = () => btwDiscardW(sid, W);
   W.el = el('div', { class: 'btw btwwin', hidden: true },
-    el('div', { class: 'btwhd' }, el('span', { class: 'btwic' }, ico('msg', 14)), el('span', { class: 'btwtt' }, '順帶一提'), promoteB, closeB),
+    el('div', { class: 'btwhd' }, el('span', { class: 'btwic' }, ico('msg', 14)), el('span', { class: 'btwtt' }, '順帶一提'), promoteB, newB, closeB),
     el('div', { class: 'btwthread' }),
     el('div', { class: 'btwcomp' }, attsEl, el('div', { class: 'btwrow' }, ta, foldB, sendB), moreEl, fi));
   W.cap = el('div', { class: 'btwcap', hidden: true, title: '點一下展開；按住拖曳可以換位置' }, ico('msg', 12), el('span', { class: 'btwcaptx' }), el('span', { class: 'btwdot' }));
@@ -3549,7 +3552,7 @@ function btwRender(W) {
   W.el.querySelector('.btwtt').textContent = '順帶一提' + (first ? ' · ' + first.q.replace(/\s+/g, ' ') : '');
   if (!W.items.length) th.append(el('div', { class: 'btwhint muted small' },
     '從目前的對話分叉出一個臨時對話：它看得到到目前為止的內容，可以接著追問。原本的對話不受影響；不用時按 ✕ 丟掉，想留著就升格成正式對話。'));
-  else if (W.forkedAt) th.append(el('div', { class: 'btwhint muted small' }, `分叉於 ${new Date(W.forkedAt).toLocaleString()}，之後原本對話的新內容它看不到；要用最新的內容問，按 💬 開一個新的。`));
+  else if (W.forkedAt) th.append(el('div', { class: 'btwhint muted small' }, `分叉於 ${new Date(W.forkedAt).toLocaleString()}，之後原本對話的新內容它看不到；要用最新的內容問，按上面的 ＋ 開一個新的。`));
   for (const it of W.items) {
     const a = el('div', { class: 'btwa ' + (it.state === 'run' ? 'run' : 'md' + (it.isError ? ' err' : '')) });
     if (it.state === 'run') a.append(el('span', { class: 'spinner' }), ' 思考中…（不影響原本的對話）');
@@ -3656,27 +3659,27 @@ function btwPark(W) { if (!W || W.parked) return; W.parked = true; if (REF.open 
 function btwFocus(W) {
   const st = btwSt(btwSid); if (!st) return;
   for (const o of st.wins) if (o !== W && !o.parked) o.parked = true;
-  W.parked = false; W.unread = false;
+  W.parked = false; W.unread = false; st.last = W.thread;
   btwRepos(); W.ta.focus();
 }
 function btwParkAll() { const F = btwFocused(btwSt(btwSid)); if (F) btwPark(F); }
 // a new window grows out of the 💬 button
-function btwGrowFrom(W) {
-  const b = $('#btwBtn').getBoundingClientRect(), p = btwPane.el.getBoundingClientRect();
+function btwGrowFrom(W, from) {
+  const b = (from || $('#btwBtn')).getBoundingClientRect(), p = btwPane.el.getBoundingClientRect();
   const dx = b.left + b.width / 2 - p.left - parseFloat(W.el.style.left), dy = b.top + b.height / 2 - p.top - parseFloat(W.el.style.top);
   W.el.style.transition = 'none';
   W.el.style.transform = `translate(${dx}px, ${dy}px) scale(.03)`; W.el.style.opacity = '0';
   W.el.getBoundingClientRect(); // apply the start state before animating
   W.el.style.transition = ''; W.el.style.transform = ''; W.el.style.opacity = '';
 }
-function btwOpenNew(sid, text) {
+function btwOpenNew(sid, text, from) {
   const st = btwSt(sid, true), s = S.sessions.find(x => x.id === sid) || {};
   const W = { thread: crypto.randomUUID(), items: [], atts: [], model: s.model ?? S.prefs.model ?? '', effort: s.effort ?? S.prefs.effort ?? '',
     parked: false, unread: false, more: false, saved: false };
   for (const o of st.wins) o.parked = true;
-  st.wins.push(W); // 新的排在最後：縮回去時停在最下面
+  st.wins.push(W); st.last = W.thread; // 新的排在最後：縮回去時停在最下面
   btwBuild(sid, W); btwRender(W); btwRenderAtts(W);
-  btwRepos(); btwGrowFrom(W); W.ta.focus();
+  btwRepos(); btwGrowFrom(W, from); W.ta.focus();
   if (text) btwAsk(sid, W, text, [], []);
   return W;
 }
@@ -3695,7 +3698,9 @@ function btwButton() {
     }
     btwPark(F); input.focus(); return;
   }
-  btwOpenNew(sid);
+  // 沒有展開中的：把上次用的那個展開回來；一個都沒有才開新的（再開一個用視窗標題列的 ＋）
+  const live = st.wins.filter(w => !w.closing), back = live.find(w => w.thread === st.last) || live[live.length - 1];
+  if (back) btwFocus(back); else btwOpenNew(sid);
 }
 // a click anywhere outside the expanded window parks it
 document.addEventListener('mousedown', e => {
@@ -3766,5 +3771,5 @@ async function btwPromoteW(sid, W) {
   toast('已升格成正式對話：保留了分叉時的上下文和順帶一提的問答，現在可以用工具、繼續聊');
 }
 $('#btwBtn').onclick = btwButton;
-$('#btwBtn').title = '順帶一提：開一個臨時對話（再按一次縮到右側；或打 /btw 問題）';
+$('#btwBtn').title = '順帶一提：打開臨時對話，再按一次縮到右側（要再開一個新的，按小視窗上的 ＋；或打 /btw 問題）';
 addEventListener('resize', () => btwRepos());
